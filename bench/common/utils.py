@@ -82,6 +82,46 @@ _ROTATING_BUFFER_CACHE_MULTIPLE = 2
 _MAX_ROTATING_BUFFER_SETS = 10000
 
 
+# Peak HBM bandwidth from the vendors' data sheets, keyed by the device name
+# torch reports. The first matching prefix wins, so more specific names come
+# first. Data-sheet figures on both vendors keep "% of HBM bandwidth"
+# comparable; triton.testing.get_dram_gbps() derives it as memory clock x bus
+# width x 2, which gives half the HBM3E figure on MI350X.
+_HBM_BANDWIDTH_GBPS_BY_NAME = (
+    ("NVIDIA H100 PCIe", 2000.0),
+    ("NVIDIA H100 NVL", 3900.0),
+    ("NVIDIA H100", 3350.0),  # SXM
+    ("NVIDIA H200", 4800.0),
+    ("NVIDIA GB200", 8000.0),
+    ("NVIDIA B200", 8000.0),
+    ("AMD Instinct MI300X", 5300.0),
+    ("AMD Instinct MI325X", 6000.0),
+    ("AMD Instinct MI350X", 8000.0),
+    ("AMD Instinct MI355X", 8000.0),
+)
+
+# For ROCm builds that report a generic device name. gfx942 also covers the
+# MI325X (6 TB/s), so this takes the MI300X figure.
+_ROCM_HBM_BANDWIDTH_GBPS = {
+    "gfx942": 5300.0,
+    "gfx950": 8000.0,
+}
+
+
+def hbm_bandwidth_gbps() -> float:
+    """Peak HBM bandwidth of the current device in GB/s."""
+    name = torch.cuda.get_device_name(torch.cuda.current_device())
+    for prefix, gbps in _HBM_BANDWIDTH_GBPS_BY_NAME:
+        if name.startswith(prefix):
+            return gbps
+    if torch.version.hip is not None:
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        arch = props.gcnArchName.split(":")[0]
+        if arch in _ROCM_HBM_BANDWIDTH_GBPS:
+            return _ROCM_HBM_BANDWIDTH_GBPS[arch]
+    return triton.testing.get_dram_gbps()
+
+
 def last_level_cache_bytes() -> int:
     """Size of the cache closest to HBM on the current device."""
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
