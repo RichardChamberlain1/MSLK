@@ -27,7 +27,8 @@ B and applies them in the epilogue.
 from collections import namedtuple
 
 import flydsl.expr as fx
-from flydsl._mlir.dialects import math as math_dialect
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import math as math_dialect, scf
 from flydsl.expr import arith, gpu, range_constexpr, rocdl
 from flydsl.expr.arith import ArithValue
 from flydsl.expr.typing import T, Vector
@@ -84,6 +85,10 @@ def make_k_tail_mask(
     what the layouts that let the groups divide K need: a load belongs to the
     group only while it stays inside that group's slice.
 
+    ``k`` is None when K is a runtime value. Whether it stops mid-tile is then
+    unknown, so ``k_padding`` alone decides whether the predicate exists, and the
+    loop has to be rolled (``always``), there being no last tile to name.
+
     ``always`` drops that last-tile test and emits the predicate on every tile.
     A rolled K loop traces its body once, so which iteration is the last is no
     longer a Python-level fact; the predicate is correct on every tile either
@@ -97,7 +102,9 @@ def make_k_tail_mask(
     # A supplied bound is a per-group K end, so whether the whole K is tile
     # aligned says nothing about whether a group's slice is: the tail can land
     # anywhere inside it, and the predicate is always needed.
-    tail = k_padding and (k_bound is not None or k % tile_k != 0)
+    tail = k_padding and (k_bound is not None or k is None or k % tile_k != 0)
+    if tail and k is None and not always:
+        raise ValueError("a runtime K needs the rolled K loop (always=True)")
     _bound = k_in if k_bound is None else k_bound
 
     def mask(k_tile_idx_py, base_k_div4, col_local_i32):
@@ -145,6 +152,37 @@ CompileConstants = namedtuple(
 )
 
 
+def check_problem_shape(*, n, k, tile_n, tile_k, in_dtype, k_padding, n_padding):
+    """Reject an N or K the kernel's loads and stores cannot cover.
+
+    Without padding the dimension must be a whole number of tiles. With it the
+    tail tile is masked a load or a store at a time, so K need only reach a
+    16-byte load and N an N_STORE_ELEMS-column store. Either may be None, when
+    it is a runtime value checked against the compiled kernel by the host.
+    """
+    if k is not None:
+        if k_padding:
+            elem_bytes = ELEM_BYTES[in_dtype]
+            k_load_elems = K_LOAD_BYTES // elem_bytes
+            if k % k_load_elems != 0:
+                raise ValueError(
+                    f"k ({k}) must be divisible by {k_load_elems} elements "
+                    f"({K_LOAD_BYTES} bytes at {elem_bytes} B/element) even with "
+                    "k_padding"
+                )
+        elif k % tile_k != 0:
+            raise ValueError(f"k ({k}) must be divisible by tile_k ({tile_k})")
+    if n is not None:
+        if n_padding:
+            if n % N_STORE_ELEMS != 0:
+                raise ValueError(
+                    f"n ({n}) must be divisible by {N_STORE_ELEMS} (the widest "
+                    "vectorised store) even with n_padding"
+                )
+        elif n % tile_n != 0:
+            raise ValueError(f"n ({n}) must be divisible by tile_n ({tile_n})")
+
+
 def validate_params(
     *,
     n,
@@ -170,6 +208,10 @@ def validate_params(
     scale-block granularity: that is what lets bf16 pick a tile_k small enough
     to keep more than one workgroup resident per CU.
 
+    ``n`` and ``k`` are None when the dimension is a runtime value, whose
+    `check_problem_shape` the host then runs per call. Block scaling sizes its
+    scale arrays from them at compile time and so needs both fixed.
+
     scale_block_n only matters to block scaling, where a tile must not straddle
     a scale block. Rowwise scaling carries one scale per row of A and per column
     of B and applies it in the epilogue, so tile_n is free of that alignment and
@@ -191,29 +233,17 @@ def validate_params(
             "quantised dtypes require a scaling scheme and bf16 requires 'none'"
         )
     blockscale = scaling == SCALING_BLOCK
-    if k_padding:
-        # The tail K tile is masked off per 16-byte load, so K only has to land on
-        # a load boundary rather than a whole tile.
-        elem_bytes = ELEM_BYTES[in_dtype]
-        k_load_elems = K_LOAD_BYTES // elem_bytes
-        if k % k_load_elems != 0:
-            raise ValueError(
-                f"k ({k}) must be divisible by {k_load_elems} elements "
-                f"({K_LOAD_BYTES} bytes at {elem_bytes} B/element) even with "
-                "k_padding"
-            )
-    elif k % tile_k != 0:
-        raise ValueError(f"k ({k}) must be divisible by tile_k ({tile_k})")
-    if n_padding:
-        # The tail N block is masked per store, whose widest form covers
-        # N_STORE_ELEMS columns, so N only has to land on that boundary.
-        if n % N_STORE_ELEMS != 0:
-            raise ValueError(
-                f"n ({n}) must be divisible by {N_STORE_ELEMS} (the widest "
-                "vectorised store) even with n_padding"
-            )
-    elif n % tile_n != 0:
-        raise ValueError(f"n ({n}) must be divisible by tile_n ({tile_n})")
+    if blockscale and (n is None or k is None):
+        raise ValueError("block scaling needs n and k fixed at compile time")
+    check_problem_shape(
+        n=n,
+        k=k,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        in_dtype=in_dtype,
+        k_padding=k_padding,
+        n_padding=n_padding,
+    )
     if scaling != SCALING_NONE and tile_k % scale_block_k != 0:
         raise ValueError(
             f"tile_k ({tile_k}) must be divisible by scale_block_k ({scale_block_k})"
@@ -350,9 +380,14 @@ def compute_compile_constants(
     elem_bytes = ELEM_BYTES[in_dtype]
     # With k_padding the last tile is only partly covered by K; it still runs, with
     # its out-of-range loads masked to zero, which contribute nothing to the sum.
-    num_k_tiles = -(-k // tile_k) if k_padding else k // tile_k
-    scale_k = k // scale_block_k
-    scale_n = n // scale_block_n
+    # A runtime K (None) leaves the tile count to the kernel, and the scale
+    # counts, which only block scaling reads, to nothing.
+    if k is None:
+        num_k_tiles = None
+    else:
+        num_k_tiles = -(-k // tile_k) if k_padding else k // tile_k
+    scale_k = None if k is None else k // scale_block_k
+    scale_n = None if n is None else n // scale_block_n
 
     tile_k_bytes = tile_k * elem_bytes
     # 64-byte micro-steps, one per pair of K32 MFMA issues.
@@ -485,6 +520,136 @@ GroupResolution = namedtuple(
 )
 
 
+WAVE_SIZE = 64
+
+
+def _wave_inclusive_scan(value_i32, lane_i32):
+    """Inclusive prefix sum of an i32 across the 64 lanes of a wave.
+
+    Hillis-Steele over ``ds_bpermute``: six exchange steps, each adding the
+    value held ``d`` lanes below where there is one.
+    """
+    zero = arith.constant(0, type=T.i32)
+    four = arith.constant(4, type=T.i32)
+    acc = value_i32
+    for d in (1, 2, 4, 8, 16, 32):
+        d_c = arith.constant(d, type=T.i32)
+        has_src = arith.cmpi(arith.CmpIPredicate.sge, lane_i32, d_c)
+        src_lane = arith.select(has_src, arith.subi(lane_i32, d_c), zero)
+        other = rocdl.ds_bpermute(T.i32, arith.muli(src_lane, four), acc)
+        acc = arith.addi(acc, arith.select(has_src, other, zero))
+    return acc
+
+
+def _resolve_packed_groups_runtime(*, meta_rsrc, meta, num_groups_in, block_idx, tile):
+    """Find the group owning a block of groups packed along one axis, where the
+    group count is only known at runtime.
+
+    The groups are concatenated with arbitrary extents, and each starts a fresh
+    run of ``tile``-sized blocks, so block ``b`` belongs to the group whose block
+    range contains it. ``meta`` names the encoding of the extents: "offsets" for
+    INT32 cumulative ends, "sizes" for INT64 counts (only the low dword is read).
+
+    A wave examines 64 groups per step, a group per lane: one metadata load
+    each, a wave prefix sum of the extents and block counts, then a ballot to
+    find the lane whose range holds ``b``. The serial depth is therefore one load
+    per 64 groups, where a group-at-a-time loop would wait on a load per group.
+    Every lane of the wave must be active.
+
+    Returns uniform i32 values ``(group_id, block_start, group_end, group_start,
+    group_size)``: the owning group (-1 when none does), the first element of the
+    block, the group's exclusive end, its first element, and its extent. A block
+    past every group's range matches none, as the grid extent is an upper bound.
+    """
+
+    def _i32(v):
+        return arith.constant(int(v), type=T.i32)
+
+    lane_i32 = arith.index_cast(T.i32, gpu.thread_id("x") % fx.Index(WAVE_SIZE))
+    block_i32 = arith.index_cast(T.i32, block_idx)
+    groups_i32 = arith.index_cast(T.i32, num_groups_in)
+    tile_c = _i32(tile)
+    tile_bump = _i32(tile - 1)
+    four = _i32(4)
+    zero = _i32(0)
+    last_lane = _i32(WAVE_SIZE - 1)
+
+    num_steps = (num_groups_in + fx.Index(WAVE_SIZE - 1)) // fx.Index(WAVE_SIZE)
+    init = [zero, zero, _i32(-1), zero, zero, zero, zero]
+    loop = scf.ForOp(
+        arith.unwrap(fx.Index(0)),
+        arith.unwrap(num_steps),
+        arith.unwrap(fx.Index(1)),
+        init,
+    )
+    with ir.InsertionPoint(loop.body):
+        step_i32 = arith.index_cast(T.i32, loop.induction_variable)
+        carry_ext, carry_blk, gid, blk_start, g_end, g_start, g_size = (
+            loop.inner_iter_args
+        )
+        g = arith.addi(arith.muli(step_i32, _i32(WAVE_SIZE)), lane_i32)
+        live = arith.cmpi(arith.CmpIPredicate.slt, g, groups_i32)
+        if meta == "offsets":
+            # The extent is the step between adjacent cumulative ends; the end
+            # below this lane's group comes from the lane below, or from the
+            # carry for the first lane of a step.
+            end_g = buffer_ops.buffer_load(meta_rsrc, g, vec_width=1, dtype=T.i32)
+            below = rocdl.ds_bpermute(
+                T.i32,
+                arith.muli(arith.maxsi(arith.subi(lane_i32, _i32(1)), zero), four),
+                end_g,
+            )
+            prev_end = arith.select(
+                arith.cmpi(arith.CmpIPredicate.eq, lane_i32, zero), carry_ext, below
+            )
+            ext_g = arith.subi(end_g, prev_end)
+        else:
+            ext_g = buffer_ops.buffer_load(
+                meta_rsrc, arith.muli(g, _i32(2)), vec_width=1, dtype=T.i32
+            )
+        # Lanes past the last group carry nothing, so they neither own a block
+        # nor move the running totals.
+        ext_g = arith.select(live, ext_g, zero)
+        blocks_g = arith.divui(arith.addi(ext_g, tile_bump), tile_c)
+
+        ext_incl = _wave_inclusive_scan(ext_g, lane_i32)
+        blk_incl = _wave_inclusive_scan(blocks_g, lane_i32)
+        start_g = arith.subi(arith.addi(carry_ext, ext_incl), ext_g)
+        blk_end = arith.addi(carry_blk, blk_incl)
+        blk_first = arith.subi(blk_end, blocks_g)
+        owns = arith.andi(
+            arith.cmpi(arith.CmpIPredicate.sge, block_i32, blk_first),
+            arith.cmpi(arith.CmpIPredicate.slt, block_i32, blk_end),
+        )
+
+        mask = rocdl.ballot(T.i64, owns)
+        found = arith.cmpi(arith.CmpIPredicate.ne, mask, arith.constant(0, type=T.i64))
+        src = arith.select(
+            found, arith.trunci(T.i32, math_dialect.cttz(mask)), zero
+        )
+        own_start = rocdl.readlane(T.i32, start_g, src)
+        own_ext = rocdl.readlane(T.i32, ext_g, src)
+        own_first = rocdl.readlane(T.i32, blk_first, src)
+        own_gid = arith.addi(arith.muli(step_i32, _i32(WAVE_SIZE)), src)
+        own_blk_start = arith.addi(
+            own_start, arith.muli(arith.subi(block_i32, own_first), tile_c)
+        )
+
+        scf.YieldOp(
+            [
+                arith.addi(carry_ext, rocdl.readlane(T.i32, ext_incl, last_lane)),
+                arith.addi(carry_blk, rocdl.readlane(T.i32, blk_incl, last_lane)),
+                arith.select(found, own_gid, gid),
+                arith.select(found, own_blk_start, blk_start),
+                arith.select(found, arith.addi(own_start, own_ext), g_end),
+                arith.select(found, own_start, g_start),
+                arith.select(found, own_ext, g_size),
+            ]
+        )
+    _, _, gid, blk_start, g_end, g_start, g_size = loop.results
+    return gid, blk_start, g_end, g_start, g_size
+
+
 def resolve_group_rows(
     *,
     arg_m_sizes,
@@ -502,6 +667,9 @@ def resolve_group_rows(
     This is the only part of the kernel that the group layout changes;
     everything downstream consumes the returned coordinates unchanged. See the
     ``layout`` argument of the kernel factory for what each encoding means.
+
+    ``num_groups`` is the group count when it is fixed at compile time, or None
+    when only ``num_groups_in`` knows it.
 
     ``m_tile_idx`` is the M-tile block id, and ``slab_idx`` the group block id
     that only the slab layouts use. ``group_id`` supplies the group when it has
@@ -543,7 +711,12 @@ def resolve_group_rows(
         group_id_i32 = (
             group_id if group_id is not None else arith.index_cast(T.i32, slab_idx)
         )
-        expected_m_i32 = arith.divui(arith.index_cast(T.i32, m_in), _i32(num_groups))
+        groups_i32 = (
+            arith.index_cast(T.i32, num_groups_in)
+            if num_groups is None
+            else _i32(num_groups)
+        )
+        expected_m_i32 = arith.divui(arith.index_cast(T.i32, m_in), groups_i32)
         group_m_start_i32 = arith.muli(group_id_i32, expected_m_i32)
         group_m_size_i32 = expected_m_i32
         row_start_i32 = arith.addi(group_m_start_i32, arith.muli(bx_i32, tile_m_c))
@@ -568,6 +741,21 @@ def resolve_group_rows(
             valid_m = expected_m_i32
             is_valid = True
         row_limit_i32 = arith.addi(group_m_start_i32, valid_m)
+    elif num_groups is None:
+        (
+            group_id_i32,
+            row_start_i32,
+            row_limit_i32,
+            group_m_start_i32,
+            group_m_size_i32,
+        ) = _resolve_packed_groups_runtime(
+            meta_rsrc=ms_rsrc,
+            meta=layout,
+            num_groups_in=num_groups_in,
+            block_idx=m_tile_idx,
+            tile=tile_m,
+        )
+        is_valid = arith.cmpi(arith.CmpIPredicate.sge, group_id_i32, _i32(0))
     else:
         # Packed layout: groups are concatenated along M, so resolve which one
         # owns this flat M-tile id from m_sizes. Doing it here rather than
@@ -669,6 +857,9 @@ def resolve_group_cols(*, arg_offsets, num_groups_in, n_block_idx, tile_n, num_g
     cumulative column ends -- the same encoding the "offsets" layout reads on
     the M axis.
 
+    ``num_groups`` is the group count when it is fixed at compile time, or None
+    when only ``num_groups_in`` knows it.
+
     Returns the owning group, the global first column of this block, and the
     group's exclusive column end, which is the bound the N tail masks against.
     Blocks past the last group match none and come back invalid, the same way
@@ -680,6 +871,23 @@ def resolve_group_cols(*, arg_offsets, num_groups_in, n_block_idx, tile_n, num_g
 
     def _i32(v):  # raw i32 constant (arith.* requires unwrapped MLIR values)
         return arith.constant(int(v), type=T.i32)
+
+    if num_groups is None:
+        group_id_i32, col_base_i32, col_limit_i32, _, _ = (
+            _resolve_packed_groups_runtime(
+                meta_rsrc=off_rsrc,
+                meta="offsets",
+                num_groups_in=num_groups_in,
+                block_idx=n_block_idx,
+                tile=tile_n,
+            )
+        )
+        return GroupColResolution(
+            group_id=group_id_i32,
+            col_base=col_base_i32,
+            col_limit=col_limit_i32,
+            is_valid=arith.cmpi(arith.CmpIPredicate.sge, group_id_i32, _i32(0)),
+        )
 
     by_i32 = arith.index_cast(T.i32, n_block_idx)
     tile_n_c = _i32(tile_n)
@@ -1997,7 +2205,8 @@ def make_n_block_coords(
     n_tile_base = wave_n_idx * fx.Index(n_per_wave)
 
     c_scale_block_n = fx.Index(scale_block_n)
-    c_scale_k = fx.Index(scale_k)
+    # Only block scaling reads the scale count, and only it requires K fixed.
+    c_scale_k = None if scale_k is None else fx.Index(scale_k)
     n_block_for_scale = []
     for ni in range_constexpr(num_acc_n):
         col_base = by_n + n_tile_base + (ni * 16)

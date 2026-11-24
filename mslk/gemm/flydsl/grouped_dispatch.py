@@ -279,6 +279,7 @@ def launch(
     roll_k=True,
     in_dtype="fp8",
     *,
+    runtime_shape=False,
     tile_m,
     tile_n,
     tile_k,
@@ -303,8 +304,14 @@ def launch(
 
     ``in_dtype`` names the operand element type the kernel is compiled for.
     ``x_scale``/``w_scale`` may be None where it carries no scales.
+
+    ``runtime_shape`` compiles the kernel with N, K and the group count left to
+    runtime rather than folded in, so that one compiled kernel serves every
+    problem shape of its tile config and variant flags. The divisibility the
+    factory would check at compile time is then checked here, per call.
     """
     from mslk.flydsl.kernels.gemm.fp8_grouped_gemm import compile_fp8_grouped_gemm
+    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm_common import check_problem_shape
 
     total_M, K = XQ.shape
     G, N = _group_and_n(WQ, m_sizes, layout)
@@ -331,10 +338,24 @@ def launch(
         # self-skips surplus tiles, so this needs no device sync and holds under
         # graph capture.
         num_m_tiles = total_M // tile_m + G
+    k_padding = K % tile_k != 0
+    # A group's column end is a runtime value when the groups divide N, so the
+    # tail mask is always needed there.
+    n_padding = (N % tile_n != 0) or layout == "n_offsets"
+    if runtime_shape:
+        check_problem_shape(
+            n=N,
+            k=K,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            in_dtype=in_dtype,
+            k_padding=k_padding,
+            n_padding=n_padding,
+        )
     launcher = compile_fp8_grouped_gemm(
-        n=N,
-        k=K,
-        num_groups=G,
+        n=None if runtime_shape else N,
+        k=None if runtime_shape else K,
+        num_groups=None if runtime_shape else G,
         tile_m=tile_m,
         tile_n=tile_n,
         tile_k=tile_k,
@@ -353,10 +374,8 @@ def launch(
         # Compile the tail-masked variant only when K stops mid-tile, so shapes
         # that divide keep the cheaper unmasked loads. This mirrors how CK picks
         # between its KPadding and Default specialisations on the host.
-        k_padding=(K % tile_k != 0),
-        # A group's column end is a runtime value when the groups divide N, so
-        # the tail mask is always needed there.
-        n_padding=(N % tile_n != 0) or layout == "n_offsets",
+        k_padding=k_padding,
+        n_padding=n_padding,
         group_based_b=group_based_b,
         row_basing=row_basing,
     )
@@ -409,6 +428,7 @@ def dispatch(
     roll_k=True,
     in_dtype="fp8",
     out=None,
+    runtime_shape=False,
 ):
     """Allocate the output if needed and run the grouped GEMM with a selected tile.
 
@@ -472,4 +492,5 @@ def dispatch(
         layout,
         roll_k,
         in_dtype,
+        runtime_shape=runtime_shape,
     )
