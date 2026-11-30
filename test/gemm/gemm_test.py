@@ -8,6 +8,8 @@
 
 import contextlib
 import os
+import subprocess
+import sys
 import unittest
 from math import prod
 from typing import Optional, Union
@@ -3652,6 +3654,25 @@ class MX6MX6Tests(unittest.TestCase):
         self.assertFalse(out_splitk.isnan().any().item(), "split-K output has NaN")
         self.assertEqual(out_splitk.shape, torch.Size([M, N]))
         torch.testing.assert_close(out_splitk, out_dense, rtol=1.6e-2, atol=1e-2)
+
+
+@skipUnlessRocm()
+class RocmInt8RegistrationTest(unittest.TestCase):
+    def test_import_registers_kernels(self) -> None:
+        # In a fresh process, so no test has imported mslk.gemm.triton.int8_gemm
+        # and registered the kernels as a side effect.
+        code = (
+            f"import sys; sys.path[:0] = {sys.path!r}\n"
+            "import torch, mslk.gemm\n"
+            "for op in ('i8i8bf16', 'i8i8bf16_dynamic'):\n"
+            "    assert torch._C._dispatch_has_kernel_for_dispatch_key(\n"
+            "        f'mslk::{op}', 'CUDA'\n"
+            "    ), f'mslk::{op} has no kernel after import mslk.gemm'\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 
 @skipUnlessGfxArch("gfx942", "gfx950")
