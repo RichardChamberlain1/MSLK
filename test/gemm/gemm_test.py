@@ -2679,9 +2679,9 @@ class BF16GroupedGradGraphCaptureTests(unittest.TestCase):
     G, M, N, K = 8, 2048, 1024, 512
 
     def _m_sizes(self) -> torch.Tensor:
-        return BF16Tests.generate_random_splits(
-            self.G, self.M, min_group_size=8
-        ).to(torch.int64)
+        return BF16Tests.generate_random_splits(self.G, self.M, min_group_size=8).to(
+            torch.int64
+        )
 
     def _check_replay(self, fn) -> None:
         expected = fn()

@@ -17,13 +17,6 @@ from mslk.bench.common.utils import (
 )
 from mslk.flydsl.common import is_flydsl_available
 from mslk.gemm.triton.fp8_gemm import matmul_fp8_block, matmul_fp8_row, to_mxfp8
-
-if is_flydsl_available():
-    from mslk.gemm.flydsl.preshuffle_gemm import (
-        flydsl_preshuffle,
-        flydsl_preshuffle_batched_gemm,
-        flydsl_preshuffle_gemm,
-    )
 from mslk.gemm.triton.grouped_gemm import grouped_gemm, grouped_gemm_fp8_rowwise
 from mslk.quantize.shuffle import (
     int4_row_quantize_zp,
@@ -614,11 +607,6 @@ class FP8Rowwise(GemmOpBase):
     FP8 matmul with rowwise scaling.
     """
 
-    @property
-    def name(self) -> str:
-        prefix = "Cutlass" if is_cuda() else "CK"
-        return f"{prefix}{self.__class__.__name__}"
-
     def __init__(self):
         self.fast_accum = True
         self.gemm_op = torch.ops.mslk.f8f8bf16_rowwise
@@ -711,41 +699,6 @@ class FP8RowwisePreshuffle(FP8Rowwise):
     @property
     def supported_accelerators(self) -> set[Accelerator]:
         return {Accelerator.AMD_GFX942, Accelerator.AMD_GFX950}
-
-    @property
-    def supported_gemm_types(self) -> set[GemmType]:
-        return {GemmType.REGULAR}
-
-    @property
-    def compute_dtype(self) -> ComputeDtype:
-        return ComputeDtype.FP8
-
-
-@register_gemm_op
-class FP8RowwisePreshuffleFlyDSL(FP8Rowwise):
-    """
-    FP8 matmul with rowwise scaling and FlyDSL preshuffle kernel (gfx950).
-    """
-
-    def __init__(self):
-        self.fast_accum = True
-
-    def preprocess(self, x, w):
-        x, wq, w_scale = super().preprocess(x, w)
-        return x, flydsl_preshuffle(wq), w_scale
-
-    def compute(self, xq, wq, x_scale, w_scale):
-        return flydsl_preshuffle_gemm(xq, wq, x_scale, w_scale)
-
-    @property
-    def supported_accelerators(self) -> set[Accelerator]:
-        return {Accelerator.AMD_GFX950}
-
-    @property
-    def supported(self) -> bool:
-        if not super().supported:
-            return False
-        return is_flydsl_available()
 
     @property
     def supported_gemm_types(self) -> set[GemmType]:
@@ -1543,11 +1496,6 @@ class FP8RowwiseBatched(GemmOpBase):
     FP8 batched matmul with rowwise scaling.
     """
 
-    @property
-    def name(self) -> str:
-        prefix = "Cutlass" if is_cuda() else "CK"
-        return f"{prefix}{self.__class__.__name__}"
-
     def quantize(self, x, w):
         assert isinstance(x, list) and isinstance(w, list)
         x = torch.stack(x, dim=0)
@@ -1577,35 +1525,6 @@ class FP8RowwiseBatched(GemmOpBase):
     @property
     def compute_dtype(self) -> ComputeDtype:
         return ComputeDtype.FP8
-
-
-@register_gemm_op
-class FP8RowwiseBatchedPreshuffleFlyDSL(FP8RowwiseBatched):
-    """
-    FP8 batched matmul with rowwise scaling and FlyDSL preshuffle kernel (gfx950).
-    """
-
-    def quantize(self, x, w):
-        xq, wq, x_scale, w_scale = super().quantize(x, w)
-        wq_shuf = torch.stack([flydsl_preshuffle(wq[i]) for i in range(wq.shape[0])])
-        return xq, wq_shuf, x_scale, w_scale
-
-    def compute(self, xq, wq, x_scale, w_scale):
-        return flydsl_preshuffle_batched_gemm(xq, wq, x_scale, w_scale)
-
-    @property
-    def supported_accelerators(self) -> set[Accelerator]:
-        return {Accelerator.AMD_GFX950}
-
-    @property
-    def supported(self) -> bool:
-        if get_current_accelerator() not in self.supported_accelerators:
-            return False
-        return is_flydsl_available()
-
-    @property
-    def supported_gemm_types(self) -> set[GemmType]:
-        return {GemmType.GROUPED}
 
 
 # This kernel is broken and causes GPU to lock up, needs some investigation
@@ -1682,11 +1601,6 @@ class FP8Blockwise(GemmOpBase):
     """
     FP8 matmul with block scaling.
     """
-
-    @property
-    def name(self) -> str:
-        prefix = "Cutlass" if is_cuda() else "CK"
-        return f"{prefix}{self.__class__.__name__}"
 
     def quantize(self, x, w):
         # Quantize both input tensors.
@@ -2117,11 +2031,6 @@ class BF16Grouped(GemmOpBase):
     """
     BF16 grouped matmul backed by cutlass or ck.
     """
-
-    @property
-    def name(self) -> str:
-        prefix = "Cutlass" if is_cuda() else "CK"
-        return f"{prefix}{self.__class__.__name__}"
 
     def preprocess(self, x, w):
         m_values = [i.shape[0] for i in x]
