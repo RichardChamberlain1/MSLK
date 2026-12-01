@@ -5,4 +5,5 @@
 # LICENSE file in the root directory of this source tree.
 
 """aiter backends of MSLK attention ops on ROCm. Importing them does not import
-aiter; the dispatch modules (``mslk/attention/dispatch/``) choose when they run."""
+aiter; the routing modules choose when they run (``mslk/attention/dispatch/``
+for the HSTU ops, ``mslk/attention/fmha/routing/`` for fmha)."""
