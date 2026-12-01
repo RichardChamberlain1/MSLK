@@ -18,7 +18,17 @@ from typing import Any, List, Optional, Sequence, Tuple, Type, TypeVar
 import torch
 from torch._utils_internal import justknobs_check
 
-from . import attn_bias, ck, cutlass, flash, flash3, flash_mtia, flydsl, triton_splitk
+from . import (
+    attn_bias,
+    ck,
+    cutlass,
+    flash,
+    flash3,
+    flash_mtia,
+    flydsl,
+    rocm_aiter,
+    triton_splitk,
+)
 from .common import AttentionBwOpBase, AttentionFwOpBase, Inputs
 
 T = TypeVar("T", Type[AttentionFwOpBase], Type[AttentionBwOpBase])
@@ -218,6 +228,20 @@ def _dispatch_fw_priority_list(
                 flydsl.FwOp,
             ]
         )
+        try:
+            from .routing.fmha import should_use_aiter
+
+            if should_use_aiter(
+                head_dim=inp.query.shape[-1],
+                dtype=inp.query.dtype,
+                num_heads=inp.query.shape[-2] if inp.query.ndim == 4 else 1,
+                seqlen=inp.query.shape[1],
+                seqlen_kv=inp.key.shape[1],
+                device=inp.device,
+            ):
+                priority_list_ops.appendleft(rocm_aiter.FwOp)
+        except ImportError:
+            pass
     # pyrefly: ignore [bad-argument-type]
     priority_list_ops.append(triton_splitk.FwOp)
     if not needs_gradient:
@@ -292,8 +316,6 @@ def _dispatch_bw(
         if _get_use_fa3():
             priority_list_ops = [flash3.BwOp] + priority_list_ops
     else:
-        # Order is a preference: ck.BwOp declines archs it has no device image
-        # for (SUPPORTED_GFX_ARCHS), which is when flydsl.BwOp is reached.
         priority_list_ops: List[Type[AttentionBwOpBase]] = [
             ck.BwOp,
             flydsl.BwOp,
