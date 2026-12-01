@@ -131,8 +131,8 @@ def sdpa_flash_fwd(
         None,  # cum_seq_k
         Lq,
         Lkv,
-        torch.tensor(0, dtype=torch.int64, device=dev),
-        torch.tensor(0, dtype=torch.int64, device=dev),
+        torch.zeros((), dtype=torch.int64, device=dev),
+        torch.zeros((), dtype=torch.int64, device=dev),
         torch.empty(0, device=dev, dtype=query.dtype),
     )
 
@@ -254,8 +254,8 @@ def sdpa_efficient_fwd(
     return (
         out_bhld,
         lse,
-        torch.tensor(0, dtype=torch.int64, device=dev),
-        torch.tensor(0, dtype=torch.int64, device=dev),
+        torch.zeros((), dtype=torch.int64, device=dev),
+        torch.zeros((), dtype=torch.int64, device=dev),
     )
 
 

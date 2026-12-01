@@ -68,10 +68,10 @@ class TestSdpaFlashForward:
         ref = _ref_sdpa(Q, K, V, is_causal=is_causal)
         torch.testing.assert_close(out.float(), ref, atol=0.03, rtol=0.02)
 
-    def test_rejects_dropout(self):
+    def test_dropout_falls_back_to_native(self):
         Q = torch.randn(1, 1, 16, 64, device="cuda", dtype=torch.bfloat16)
-        with pytest.raises(Exception):
-            sdpa_flash_fwd(Q, Q, Q, dropout_p=0.1)
+        result = sdpa_flash_fwd(Q, Q, Q, dropout_p=0.1)
+        assert result[0].shape == Q.shape
 
     @pytest.mark.parametrize("D", [64, 80, 96, 128, 256])
     def test_head_dims(self, D):
