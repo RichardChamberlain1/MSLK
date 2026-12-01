@@ -30,11 +30,19 @@ def _ref_sdpa(Q, K, V, scale=None, is_causal=False, attn_mask=None):
                 if j > i + (Lkv - Lq):
                     mask[i, j] = float("-inf")
         return torch.nn.functional.scaled_dot_product_attention(
-            Q.float(), K.float(), V.float(), scale=scale, attn_mask=mask,
+            Q.float(),
+            K.float(),
+            V.float(),
+            scale=scale,
+            attn_mask=mask,
         )
     return torch.nn.functional.scaled_dot_product_attention(
-        Q.float(), K.float(), V.float(),
-        scale=scale, is_causal=is_causal, attn_mask=attn_mask,
+        Q.float(),
+        K.float(),
+        V.float(),
+        scale=scale,
+        is_causal=is_causal,
+        attn_mask=attn_mask,
     )
 
 
@@ -110,24 +118,30 @@ class TestSdpaFlashBackward:
     )
     @pytest.mark.parametrize("is_causal", [False, True])
     def test_backward_correctness(self, dtype, B, H, Lq, Lkv, D, is_causal):
-        Q = torch.randn(
-            B, H, Lq, D, device="cuda", dtype=dtype, requires_grad=True
-        )
-        K = torch.randn(
-            B, H, Lkv, D, device="cuda", dtype=dtype, requires_grad=True
-        )
-        V = torch.randn(
-            B, H, Lkv, D, device="cuda", dtype=dtype, requires_grad=True
-        )
+        Q = torch.randn(B, H, Lq, D, device="cuda", dtype=dtype, requires_grad=True)
+        K = torch.randn(B, H, Lkv, D, device="cuda", dtype=dtype, requires_grad=True)
+        V = torch.randn(B, H, Lkv, D, device="cuda", dtype=dtype, requires_grad=True)
 
         result = sdpa_flash_fwd(Q, K, V, is_causal=is_causal)
         out, lse = result[0], result[1]
 
         grad = torch.randn_like(out)
         dQ, dK, dV = sdpa_flash_bwd(
-            grad, Q, K, V, out, lse,
-            result[2], result[3], result[4], result[5],
-            0.0, is_causal, result[6], result[6], scale=None,
+            grad,
+            Q,
+            K,
+            V,
+            out,
+            lse,
+            result[2],
+            result[3],
+            result[4],
+            result[5],
+            0.0,
+            is_causal,
+            result[6],
+            result[6],
+            scale=None,
         )
 
         assert dQ.shape == Q.shape
@@ -140,27 +154,36 @@ class TestSdpaFlashBackward:
         ref_out = _ref_sdpa(Q_ref, K_ref, V_ref, is_causal=is_causal)
         ref_out.backward(grad.float())
 
-        torch.testing.assert_close(
-            dQ.float(), Q_ref.grad, atol=0.05, rtol=0.03
-        )
-        torch.testing.assert_close(
-            dK.float(), K_ref.grad, atol=0.05, rtol=0.03
-        )
-        torch.testing.assert_close(
-            dV.float(), V_ref.grad, atol=0.05, rtol=0.03
-        )
+        torch.testing.assert_close(dQ.float(), Q_ref.grad, atol=0.05, rtol=0.03)
+        torch.testing.assert_close(dK.float(), K_ref.grad, atol=0.05, rtol=0.03)
+        torch.testing.assert_close(dV.float(), V_ref.grad, atol=0.05, rtol=0.03)
 
     def test_backward_cross_attn(self):
         Q = torch.randn(
-            1, 2, 16, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            16,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
         K = torch.randn(
-            1, 2, 64, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            64,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
         V = torch.randn(
-            1, 2, 64, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            64,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
 
@@ -168,9 +191,21 @@ class TestSdpaFlashBackward:
         out, lse = result[0], result[1]
         grad = torch.randn_like(out)
         dQ, dK, dV = sdpa_flash_bwd(
-            grad, Q, K, V, out, lse,
-            result[2], result[3], result[4], result[5],
-            0.0, False, result[6], result[6], scale=None,
+            grad,
+            Q,
+            K,
+            V,
+            out,
+            lse,
+            result[2],
+            result[3],
+            result[4],
+            result[5],
+            0.0,
+            False,
+            result[6],
+            result[6],
+            scale=None,
         )
         assert dQ.shape == Q.shape
         assert dK.shape == K.shape
@@ -198,12 +233,19 @@ class TestSdpaEfficientForward:
         V = torch.randn(1, 2, 64, 64, device="cuda", dtype=torch.bfloat16)
 
         out, _, _, _ = sdpa_efficient_fwd(
-            Q, K, V, attn_bias=None, compute_log_sumexp=False,
+            Q,
+            K,
+            V,
+            attn_bias=None,
+            compute_log_sumexp=False,
             is_causal=True,
         )
         # Top-left causal: row i attends to columns 0..i
         ref = torch.nn.functional.scaled_dot_product_attention(
-            Q.float(), K.float(), V.float(), is_causal=True,
+            Q.float(),
+            K.float(),
+            V.float(),
+            is_causal=True,
         )
         torch.testing.assert_close(out.float(), ref, atol=0.03, rtol=0.02)
 
@@ -212,7 +254,11 @@ class TestSdpaEfficientForward:
         bias = torch.randn(1, 1, 16, 16, device="cuda", dtype=torch.bfloat16)
         with pytest.raises(NotImplementedError, match="is_causal"):
             sdpa_efficient_fwd(
-                Q, Q, Q, attn_bias=bias, compute_log_sumexp=False,
+                Q,
+                Q,
+                Q,
+                attn_bias=bias,
+                compute_log_sumexp=False,
                 is_causal=True,
             )
 
@@ -221,15 +267,30 @@ class TestSdpaEfficientForward:
 class TestSdpaEfficientBackward:
     def test_efficient_bwd(self):
         Q = torch.randn(
-            1, 2, 32, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            32,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
         K = torch.randn(
-            1, 2, 32, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            32,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
         V = torch.randn(
-            1, 2, 32, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            32,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
 
@@ -238,8 +299,18 @@ class TestSdpaEfficientBackward:
         )
         grad = torch.randn_like(out)
         dQ, dK, dV, dB = sdpa_efficient_bwd(
-            grad, Q, K, V, None, out, lse, seed, offset,
-            0.0, [True, True, True, False], is_causal=False,
+            grad,
+            Q,
+            K,
+            V,
+            None,
+            out,
+            lse,
+            seed,
+            offset,
+            0.0,
+            [True, True, True, False],
+            is_causal=False,
         )
         assert dQ.shape == Q.shape
         assert dK.shape == K.shape
@@ -280,11 +351,21 @@ class TestSdpaKisV:
 
     def test_flash_k_is_v_backward(self):
         Q = torch.randn(
-            1, 2, 32, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            32,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
         KV = torch.randn(
-            1, 2, 32, 64, device="cuda", dtype=torch.bfloat16,
+            1,
+            2,
+            32,
+            64,
+            device="cuda",
+            dtype=torch.bfloat16,
             requires_grad=True,
         )
 
@@ -292,9 +373,21 @@ class TestSdpaKisV:
         out, lse = result[0], result[1]
         grad = torch.randn_like(out)
         dQ, dK, dV = sdpa_flash_bwd(
-            grad, Q, KV, KV, out, lse,
-            result[2], result[3], result[4], result[5],
-            0.0, False, result[6], result[6], scale=None,
+            grad,
+            Q,
+            KV,
+            KV,
+            out,
+            lse,
+            result[2],
+            result[3],
+            result[4],
+            result[5],
+            0.0,
+            False,
+            result[6],
+            result[6],
+            scale=None,
         )
         assert dQ.shape == Q.shape
         assert dK.shape == KV.shape
@@ -321,10 +414,7 @@ class TestSdpaEdgeCases:
 @skip_no_cuda
 class TestSdpaAtenOverride:
     def test_override_api_exists(self):
-        from mslk.attention.sdpa import (
-            disable_aten_override,
-            enable_aten_override,
-        )
+        from mslk.attention.sdpa import disable_aten_override, enable_aten_override
 
         assert callable(enable_aten_override)
         assert callable(disable_aten_override)

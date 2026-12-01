@@ -11,7 +11,6 @@ test_backward.py) which exercises aiterF/aiterB via ALL_FW_OPS/ALL_BW_OPS.
 
 import pytest
 import torch
-
 from mslk.attention import fmha
 from mslk.attention.fmha import rocm_aiter as aiter_fmha
 
@@ -67,9 +66,7 @@ class TestAiterFmhaNotSupported:
             query=q,
             key=q,
             value=q,
-            attn_bias=fmha.attn_bias.BlockDiagonalCausalMask.from_seqlens(
-                [32, 32]
-            ),
+            attn_bias=fmha.attn_bias.BlockDiagonalCausalMask.from_seqlens([32, 32]),
         )
         reasons = aiter_fmha.FwOp.not_supported_reasons(inp)
         assert any("bias type" in r.lower() for r in reasons), reasons

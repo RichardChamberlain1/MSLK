@@ -42,11 +42,7 @@ def _flash_causal_bias(is_causal: bool, Lq: int, Lkv: int):
         LowerTriangularMask,
     )
 
-    return (
-        LowerTriangularMask()
-        if Lq == Lkv
-        else LowerTriangularFromBottomRightMask()
-    )
+    return LowerTriangularMask() if Lq == Lkv else LowerTriangularFromBottomRightMask()
 
 
 def _efficient_causal_bias(is_causal: bool, Lq: int, Lkv: int):
@@ -60,9 +56,7 @@ def _efficient_causal_bias(is_causal: bool, Lq: int, Lkv: int):
 
 def _validate_4d(name: str, t: torch.Tensor) -> None:
     if t.ndim != 4:
-        raise ValueError(
-            f"MSLK SDPA {name}: expected 4-D [B,H,L,E], got {t.ndim}-D"
-        )
+        raise ValueError(f"MSLK SDPA {name}: expected 4-D [B,H,L,E], got {t.ndim}-D")
 
 
 # ---------------------------------------------------------------------------
@@ -119,9 +113,7 @@ def sdpa_flash_fwd(
 
     out_bhld = _bmhk_to_bhld(out)
     if lse is None:
-        lse = torch.empty(
-            B, H, 0, device=query.device, dtype=torch.float32
-        )
+        lse = torch.empty(B, H, 0, device=query.device, dtype=torch.float32)
 
     dev = query.device
     return (
@@ -246,9 +238,7 @@ def sdpa_efficient_fwd(
 
     out_bhld = _bmhk_to_bhld(out)
     if not compute_log_sumexp or lse is None:
-        lse = torch.empty(
-            B, H, 0, device=query.device, dtype=torch.float32
-        )
+        lse = torch.empty(B, H, 0, device=query.device, dtype=torch.float32)
 
     dev = query.device
     return (
@@ -327,21 +317,15 @@ def sdpa_efficient_bwd(
 
 
 def _native_flash_fwd(*args, **kwargs):
-    return torch.ops.aten._scaled_dot_product_flash_attention(
-        *args, **kwargs
-    )
+    return torch.ops.aten._scaled_dot_product_flash_attention(*args, **kwargs)
 
 
 def _native_flash_bwd(*args, **kwargs):
-    return torch.ops.aten._scaled_dot_product_flash_attention_backward(
-        *args, **kwargs
-    )
+    return torch.ops.aten._scaled_dot_product_flash_attention_backward(*args, **kwargs)
 
 
 def _native_efficient_fwd(*args, **kwargs):
-    return torch.ops.aten._scaled_dot_product_efficient_attention(
-        *args, **kwargs
-    )
+    return torch.ops.aten._scaled_dot_product_efficient_attention(*args, **kwargs)
 
 
 def _native_efficient_bwd(*args, **kwargs):
@@ -372,9 +356,7 @@ def enable_aten_override() -> None:
         return
 
     lib = torch.library.Library("aten", "IMPL")
-    lib.impl(
-        "_scaled_dot_product_flash_attention", sdpa_flash_fwd, "CUDA"
-    )
+    lib.impl("_scaled_dot_product_flash_attention", sdpa_flash_fwd, "CUDA")
     lib.impl(
         "_scaled_dot_product_flash_attention_backward",
         sdpa_flash_bwd,
