@@ -26,6 +26,37 @@ def _bmhk_to_bhld(t: torch.Tensor) -> torch.Tensor:
     return t.transpose(1, 2)
 
 
+def _fold_heads(*tensors: torch.Tensor) -> bool:
+    """Whether to run [B, H, L, E] tensors as [B*H, L, 1, E] rather than [B, L, H, E].
+
+    The kernels read a [B, L, H, E] view in place only if its heads are adjacent
+    (stride(1) == E in [B, H, L, E] terms) and copy it otherwise, while folding
+    heads into the batch is free for [B, H, L, E] storage. Pick the layout that
+    copies fewer elements.
+    """
+    H = tensors[0].shape[1]
+    if H == 1 or any(t.shape[1] != H for t in tensors):
+        return False
+
+    def foldable(t: torch.Tensor) -> bool:
+        return t.stride(0) == H * t.stride(1) and t.stride(2) == t.shape[-1]
+
+    def heads_adjacent(t: torch.Tensor) -> bool:
+        return t.stride(1) == t.shape[-1]
+
+    fold_copies = sum(t.numel() for t in tensors if not foldable(t))
+    bmhk_copies = sum(t.numel() for t in tensors if not heads_adjacent(t))
+    return fold_copies < bmhk_copies
+
+
+def _bhld_to_folded(t: torch.Tensor) -> torch.Tensor:
+    return t.reshape(t.shape[0] * t.shape[1], t.shape[2], 1, t.shape[3])
+
+
+def _folded_to_bhld(t: torch.Tensor, B: int, H: int) -> torch.Tensor:
+    return t.reshape(B, H, t.shape[1], t.shape[3])
+
+
 def _fmha():
     """Lazy import to avoid pulling in FlyDSL at module load."""
     from mslk.attention import fmha
@@ -57,6 +88,50 @@ def _efficient_causal_bias(is_causal: bool, Lq: int, Lkv: int):
 def _validate_4d(name: str, t: torch.Tensor) -> None:
     if t.ndim != 4:
         raise ValueError(f"MSLK SDPA {name}: expected 4-D [B,H,L,E], got {t.ndim}-D")
+
+
+def _forward(query, key, value, attn_bias, scale):
+    """Run the fmha forward on [B, H, L, E] inputs; returns ([B, H, Lq, Ev], LSE)."""
+    B, H = query.shape[:2]
+    fmha = _fmha()
+    fold = not isinstance(attn_bias, torch.Tensor) and _fold_heads(query, key, value)
+    to_k = _bhld_to_folded if fold else _bhld_to_bmhk
+    out, lse = fmha.memory_efficient_attention_forward_requires_grad(
+        to_k(query), to_k(key), to_k(value), attn_bias=attn_bias, scale=scale
+    )
+    if not fold:
+        return _bmhk_to_bhld(out), lse
+    if lse is not None:
+        lse = lse.reshape(B, H, lse.shape[-1])
+    return _folded_to_bhld(out, B, H), lse
+
+
+def _backward(grad_out, query, key, value, out, logsumexp, attn_bias, scale):
+    """Run the fmha backward on [B, H, L, E] tensors; returns (dq, dk, dv) [B, H, L, E]."""
+    B, H = query.shape[:2]
+    fmha = _fmha()
+    fold = not isinstance(attn_bias, torch.Tensor) and _fold_heads(
+        query, key, value, out, grad_out
+    )
+    if fold:
+        to_k = _bhld_to_folded
+        lse = logsumexp.reshape(B * H, 1, logsumexp.shape[-1])
+    else:
+        to_k = _bhld_to_bmhk
+        lse = logsumexp
+    dq, dk, dv = fmha.memory_efficient_attention_backward(
+        to_k(grad_out),
+        to_k(out),
+        lse,
+        to_k(query),
+        to_k(key),
+        to_k(value),
+        attn_bias=attn_bias,
+        scale=scale,
+    )
+    if fold:
+        return tuple(_folded_to_bhld(g, B, H) for g in (dq, dk, dv))
+    return _bmhk_to_bhld(dq), _bmhk_to_bhld(dk), _bmhk_to_bhld(dv)
 
 
 # ---------------------------------------------------------------------------
@@ -100,18 +175,8 @@ def sdpa_flash_fwd(
     B, H, Lq, D = query.shape
     _, _, Lkv, _ = key.shape
 
-    Q = _bhld_to_bmhk(query)
-    K = _bhld_to_bmhk(key)
-    V = _bhld_to_bmhk(value)
-
     attn_bias = _flash_causal_bias(is_causal, Lq, Lkv)
-
-    fmha = _fmha()
-    out, lse = fmha.memory_efficient_attention_forward_requires_grad(
-        Q, K, V, attn_bias=attn_bias, scale=scale
-    )
-
-    out_bhld = _bmhk_to_bhld(out)
+    out_bhld, lse = _forward(query, key, value, attn_bias, scale)
     if lse is None:
         lse = torch.empty(B, H, 0, device=query.device, dtype=torch.float32)
 
@@ -166,23 +231,9 @@ def sdpa_flash_bwd(
             scale=scale,
         )
 
-    B, H, Lq, D = query.shape
-    _, _, Lkv, _ = key.shape
+    Lq, Lkv = query.shape[2], key.shape[2]
     attn_bias = _flash_causal_bias(is_causal, Lq, Lkv)
-
-    fmha = _fmha()
-    dq, dk, dv = fmha.memory_efficient_attention_backward(
-        _bhld_to_bmhk(grad_out),
-        _bhld_to_bmhk(out),
-        logsumexp,
-        _bhld_to_bmhk(query),
-        _bhld_to_bmhk(key),
-        _bhld_to_bmhk(value),
-        attn_bias=attn_bias,
-        scale=scale,
-    )
-
-    return _bmhk_to_bhld(dq), _bmhk_to_bhld(dk), _bmhk_to_bhld(dv)
+    return _backward(grad_out, query, key, value, out, logsumexp, attn_bias, scale)
 
 
 # ---------------------------------------------------------------------------
@@ -223,20 +274,11 @@ def sdpa_efficient_fwd(
     B, H, Lq, D = query.shape
     _, _, Lkv, _ = key.shape
 
-    Q = _bhld_to_bmhk(query)
-    K = _bhld_to_bmhk(key)
-    V = _bhld_to_bmhk(value)
-
     bias = _efficient_causal_bias(is_causal, Lq, Lkv)
     if attn_bias is not None and bias is None:
         bias = attn_bias
 
-    fmha = _fmha()
-    out, lse = fmha.memory_efficient_attention_forward_requires_grad(
-        Q, K, V, attn_bias=bias, scale=scale
-    )
-
-    out_bhld = _bmhk_to_bhld(out)
+    out_bhld, lse = _forward(query, key, value, bias, scale)
     if not compute_log_sumexp or lse is None:
         lse = torch.empty(B, H, 0, device=query.device, dtype=torch.float32)
 
@@ -290,25 +332,13 @@ def sdpa_efficient_bwd(
     if grad_input_mask[3]:
         raise NotImplementedError("MSLK SDPA: bias gradient not supported")
 
-    B, H, Lq, D = query.shape
-    _, _, Lkv, _ = key.shape
+    Lq, Lkv = query.shape[2], key.shape[2]
     bias = _efficient_causal_bias(is_causal, Lq, Lkv)
     if attn_bias is not None and bias is None:
         bias = attn_bias
 
-    fmha = _fmha()
-    dq, dk, dv = fmha.memory_efficient_attention_backward(
-        _bhld_to_bmhk(grad_out),
-        _bhld_to_bmhk(out),
-        logsumexp,
-        _bhld_to_bmhk(query),
-        _bhld_to_bmhk(key),
-        _bhld_to_bmhk(value),
-        attn_bias=bias,
-        scale=scale,
-    )
-
-    return _bmhk_to_bhld(dq), _bmhk_to_bhld(dk), _bmhk_to_bhld(dv), None
+    dq, dk, dv = _backward(grad_out, query, key, value, out, logsumexp, bias, scale)
+    return dq, dk, dv, None
 
 
 # ---------------------------------------------------------------------------
