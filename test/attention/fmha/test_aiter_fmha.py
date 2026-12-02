@@ -71,19 +71,65 @@ class TestAiterFmhaNotSupported:
         reasons = aiter_fmha.FwOp.not_supported_reasons(inp)
         assert any("bias type" in r.lower() for r in reasons), reasons
 
-    def test_fw_dispatch_empty_table(self):
-        """Empty tuning table: AITER should not appear in auto-dispatch."""
-        from mslk.attention.fmha.dispatch import _dispatch_fw_priority_list
+    @pytest.mark.parametrize("backend", ["aiter", "mslk"])
+    def test_dispatch_follows_routing(self, backend):
+        from mslk.aiter.common import is_aiter_enabled
+        from mslk.aiter.routing import force_backend
+
+        if backend == "aiter" and not is_aiter_enabled("fmha"):
+            pytest.skip("AITER fmha is switched off")
+        from mslk.attention.fmha.dispatch import (
+            _dispatch_bw,
+            _dispatch_fw_priority_list,
+        )
 
         q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
         inp = fmha.Inputs(query=q, key=q, value=q)
-        priority = _dispatch_fw_priority_list(inp, needs_gradient=False)
-        assert aiter_fmha.FwOp not in priority, (
-            "AITER should not be in auto-dispatch with an empty tuning table"
+        with force_backend("fmha", backend):
+            fw = _dispatch_fw_priority_list(inp, needs_gradient=True)
+            bw = _dispatch_bw(inp, varlen_lse_packed=None)
+        if backend == "aiter":
+            assert fw[0] is aiter_fmha.FwOp and bw is aiter_fmha.BwOp
+        else:
+            assert aiter_fmha.FwOp not in fw and bw is not aiter_fmha.BwOp
+
+    def test_dispatch_skips_tensor_bias(self):
+        from mslk.aiter.routing import force_backend
+        from mslk.attention.fmha.attn_bias import LowerTriangularMaskWithTensorBias
+        from mslk.attention.fmha.dispatch import _dispatch_fw_priority_list
+
+        q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
+        bias = LowerTriangularMaskWithTensorBias(
+            torch.zeros(1, 4, 32, 32, device="cuda", dtype=torch.bfloat16)
         )
+        inp = fmha.Inputs(query=q, key=q, value=q, attn_bias=bias)
+        with force_backend("fmha", "aiter"):
+            assert aiter_fmha.FwOp not in _dispatch_fw_priority_list(inp, True)
 
     def test_bw_rejects_dropout(self):
         q = torch.randn(1, 32, 4, 64, device="cuda", dtype=torch.bfloat16)
         inp = fmha.Inputs(query=q, key=q, value=q, p=0.1)
         reasons = aiter_fmha.BwOp.not_supported_reasons(inp)
         assert any("dropout" in r.lower() for r in reasons)
+
+
+def test_seqlen_q_bucket():
+    from mslk.attention.fmha.routing.fmha import seqlen_q_p2
+
+    assert [seqlen_q_p2(n) for n in (1, 16, 17, 32, 33, 224, 2200)] == [
+        16,
+        16,
+        32,
+        32,
+        64,
+        256,
+        4096,
+    ]
+
+
+def test_batch_heads_bucket():
+    from mslk.attention.fmha.routing.fmha import batch_heads_max
+
+    assert [
+        batch_heads_max(n) for n in (1, 64, 65, 96, 97, 700, 769, 1200, 1537, 9000)
+    ] == [64, 64, 96, 96, 128, 768, 1024, 1536, 2048, 12288]

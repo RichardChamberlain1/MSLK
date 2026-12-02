@@ -209,6 +209,33 @@ def _run_priority_list(
     raise NotImplementedError(msg)
 
 
+def _routed_to_aiter(direction: str, inp: Inputs) -> bool:
+    """Whether the FMHA tuning table sends this dense call to AITER. The table
+    is tuned without GQA."""
+    if inp.query.ndim != 4 or inp.key.shape[2] != inp.query.shape[2]:
+        return False
+    if type(inp.attn_bias) not in (
+        type(None),
+        attn_bias.LowerTriangularMask,
+        attn_bias.LowerTriangularFromBottomRightMask,
+    ):
+        return False
+    try:
+        from .routing.fmha import should_use_aiter
+    except ImportError:
+        return False
+    return should_use_aiter(
+        direction=direction,
+        head_dim=inp.query.shape[-1],
+        dtype=inp.query.dtype,
+        causal=inp.attn_bias is not None,
+        batch_heads=inp.query.shape[0] * inp.query.shape[2],
+        seqlen=inp.query.shape[1],
+        seqlen_kv=inp.key.shape[1],
+        device=inp.device,
+    )
+
+
 def _dispatch_fw_priority_list(
     inp: Inputs, needs_gradient: bool
 ) -> Sequence[Type[AttentionFwOpBase]]:
@@ -228,20 +255,8 @@ def _dispatch_fw_priority_list(
                 flydsl.FwOp,
             ]
         )
-        try:
-            from .routing.fmha import should_use_aiter
-
-            if should_use_aiter(
-                head_dim=inp.query.shape[-1],
-                dtype=inp.query.dtype,
-                num_heads=inp.query.shape[-2] if inp.query.ndim == 4 else 1,
-                seqlen=inp.query.shape[1],
-                seqlen_kv=inp.key.shape[1],
-                device=inp.device,
-            ):
-                priority_list_ops.appendleft(rocm_aiter.FwOp)
-        except ImportError:
-            pass
+        if _routed_to_aiter("fwd", inp):
+            priority_list_ops.appendleft(rocm_aiter.FwOp)
     # pyrefly: ignore [bad-argument-type]
     priority_list_ops.append(triton_splitk.FwOp)
     if not needs_gradient:
@@ -320,6 +335,8 @@ def _dispatch_bw(
             ck.BwOp,
             flydsl.BwOp,
         ]
+        if _routed_to_aiter("bwd", inp):
+            priority_list_ops.insert(0, rocm_aiter.BwOp)
 
     # NOTE: If we have a variable seqlen `attn_bias`, we need to get a BW pass
     # that supports the LSE format
