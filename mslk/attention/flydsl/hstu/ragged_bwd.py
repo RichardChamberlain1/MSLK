@@ -163,6 +163,9 @@ def hstu_ragged_bwd(
 
     dim = next(d for d in _DIMS if d >= max(dim_qk, dim_v))
     block_m, block_n = gfx950_tile_defaults(dim, N, arch)
+    if dim == 256:
+        # 32x128 (the short-sequence default) spills; long sequences use 16x64.
+        block_m, block_n = 16, 64
     if dim == 64 and N <= 1024:
         block_m, block_n = 32, 64
     if dim >= 64 and 0 < max_attn_len <= _SMALL_WINDOW:

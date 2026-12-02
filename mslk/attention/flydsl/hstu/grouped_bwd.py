@@ -148,13 +148,13 @@ def hstu_grouped_bwd(
         return
 
     dim = next(d for d in _DIMS if d >= max(dim_qk, dim_v))
-    if num_targets is None and dim == 256:
-        # Same mask; the D 256 kernel without targets fails LLVM's verifier.
-        num_targets = torch.zeros(num_seqs, dtype=torch.int64, device=q.device)
     # Mean sequence length: per-group lengths stay on the device.
     block_m, block_n = gfx950_tile_defaults(dim, num_tokens // num_seqs, arch)
     if dim == 64:
         block_m, block_n = 32, 64
+    elif dim == 256:
+        # 32x128 (the short-sequence default) spills; long sequences use 16x64.
+        block_m, block_n = 16, 64
     lower = invalid_attn_mask_type == LOWER
     spec = MaskSpec(
         invalid_attn_mask_type,
