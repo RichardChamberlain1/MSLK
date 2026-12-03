@@ -7,9 +7,10 @@
 """Which backend serves ragged HSTU self-attention (``mslk::hstu_ragged_fwd``
 and ``mslk::hstu_ragged_bwd``) on ROCm.
 
-- ``mslk``: the pure-PyTorch reference for now. It serves calls the aiter
-  backends decline and empty calls (``N == 0``), and the shapes the table gives
-  it.
+- ``mslk``: MSLK's FlyDSL kernels (:mod:`mslk.attention.flydsl.hstu.ragged_fwd`,
+  :mod:`mslk.attention.flydsl.hstu.ragged_bwd`), and the pure-PyTorch reference
+  for inputs they decline (e.g. fp32). They serve calls the aiter backends
+  decline and empty calls (``N == 0``), and the shapes the table gives them.
 - ``aiter_triton``, ``aiter_flydsl``: aiter's HSTU kernels, for the shapes in
   ``tables/hstu_ragged.csv`` (written by ``bench/aiter/tune_hstu_ragged.py``).
 
@@ -41,6 +42,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 from mslk.aiter.routing import device_key, MSLK, OpRouting
+from mslk.attention.dispatch._flydsl import runs_flydsl
 
 OP: str = "hstu_ragged"
 AITER_TRITON: str = "aiter_triton"
@@ -60,12 +62,27 @@ _TABLE = ("mslk.attention.dispatch", "tables/hstu_ragged.csv")
 
 # Backends are imported on first use.
 def _mslk_fwd(q: torch.Tensor, **kwargs: Any) -> Tuple[torch.Tensor, torch.Tensor]:
+    if runs_flydsl(q):
+        from mslk.attention.flydsl.hstu.ragged_fwd import hstu_ragged_fwd
+
+        try:
+            return hstu_ragged_fwd(q=q, **kwargs)
+        except NotImplementedError:
+            pass
     from mslk.attention.hstu import _reference_backend
 
     return _reference_backend.ragged_fwd(q, **kwargs)
 
 
 def _mslk_bwd(q: torch.Tensor, **kwargs: Any) -> None:
+    if runs_flydsl(q):
+        from mslk.attention.flydsl.hstu.ragged_bwd import hstu_ragged_bwd
+
+        try:
+            hstu_ragged_bwd(q=q, **kwargs)
+            return
+        except NotImplementedError:
+            pass
     from mslk.attention.hstu import _reference_backend
 
     _reference_backend.ragged_bwd(q, **kwargs)
