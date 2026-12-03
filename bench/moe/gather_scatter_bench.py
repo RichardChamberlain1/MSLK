@@ -200,19 +200,21 @@ def bench_combine_or_split_shuffling(
     if input_num_tokens < (EP * input_num_experts) != 0:
         return
 
-    input_num_tokens_per_expert: int = input_num_tokens // (EP * input_num_experts)
-    token_counts: torch.Tensor = (
-        torch.ones(
-            [EP, input_num_experts],
-            dtype=torch.int32,
-            device=_ACCELERATOR_TAG,
-        )
-        * input_num_tokens_per_expert
+    # Each rank sends input_num_tokens // EP tokens; the remainder that doesn't
+    # divide evenly across experts goes one token each to the first experts.
+    per_rank, remainder = divmod(input_num_tokens // EP, input_num_experts)
+    token_counts: torch.Tensor = torch.full(
+        [EP, input_num_experts],
+        per_rank,
+        dtype=torch.int32,
+        device=_ACCELERATOR_TAG,
     )
+    token_counts[:, :remainder] += 1
     if not is_balanced:
         for i in range(EP):
-            token_counts[i, start_expert_index] -= input_num_tokens_per_expert
-            token_counts[i, end_expert_index - 1] += input_num_tokens_per_expert
+            moved = token_counts[i, start_expert_index].item()
+            token_counts[i, start_expert_index] -= moved
+            token_counts[i, end_expert_index - 1] += moved
 
     assert token_counts.sum().item() == input_num_tokens
 
@@ -232,7 +234,7 @@ def bench_combine_or_split_shuffling(
                     token_counts,
                     expert_start=start_expert_index,
                     expert_end=end_expert_index,
-                    is_balanced=is_balanced,
+                    is_padded=is_padded,
                 )
             else:
                 split_shuffling(
@@ -240,7 +242,7 @@ def bench_combine_or_split_shuffling(
                     token_counts,
                     expert_start=start_expert_index,
                     expert_end=end_expert_index,
-                    is_balanced=is_balanced,
+                    is_padded=is_padded,
                 )
 
     fn()
@@ -261,6 +263,23 @@ def bench_combine_or_split_shuffling(
         f"{is_balanced=}, {is_padded=}, "
         f"mslk_time={mslk_time:7.3f}us, mslk_bw={mslk_bw:8.3f}GBytes/s."
     )
+
+
+def _index_shuffling_supported(E: int, K: int) -> bool:
+    # On ROCm, top_k > 1 is only compiled for 16 and 32 experts.
+    return not torch.version.hip or K == 1 or E in (16, 32)
+
+
+def _run_case(bench_fn, *args, **kwargs) -> None:
+    # Report a failing case and keep going, so one error doesn't end the run.
+    try:
+        bench_fn(*args, **kwargs)
+    except Exception as e:
+        name = getattr(bench_fn, "__name__", None) or bench_fn.func.__name__
+        params = ", ".join(
+            [str(a) for a in args] + [f"{k}={v}" for k, v in kwargs.items()]
+        )
+        print(f"Benchmark {name}({params}) failed: {type(e).__name__}: {e}")
 
 
 def _rel_err(out: torch.Tensor, ref: torch.Tensor) -> float:
@@ -357,26 +376,37 @@ def main(kernels: Optional[str]):
     # Gather/Scatter
     if should_bench_kernel(gather_scale_dense_tokens):
         for E, T, D in itertools.product(Es, Ts, Ds):
-            bench_gather_scale_dense_tokens(E, T, D, quantize=False)
+            _run_case(bench_gather_scale_dense_tokens, E, T, D, quantize=False)
 
     if should_bench_kernel(gather_scale_quant_dense_tokens):
         for E, T, D in itertools.product(Es, Ts, Ds):
-            bench_gather_scale_dense_tokens(E, T, D, quantize=True)
+            _run_case(bench_gather_scale_dense_tokens, E, T, D, quantize=True)
 
     if should_bench_kernel(scatter_add_along_first_dim):
         for T, D in itertools.product(Ts, Ds):
-            bench_scatter_add_along_first_dim(T, T, D)
+            _run_case(bench_scatter_add_along_first_dim, T, T, D)
 
     if should_bench_kernel(scatter_add_dense_tokens):
         for T, D in itertools.product(Ts, Ds):
-            bench_scatter_add_dense_tokens(T, T, D)
+            _run_case(bench_scatter_add_dense_tokens, T, T, D)
 
     Ks = [1, 2, 4]
     Es = [16, 32, 128, 320]
     # Shuffling
     if should_bench_kernel(index_shuffling):
+        skipped = [
+            (E, K)
+            for E, K in itertools.product(Es, Ks)
+            if not _index_shuffling_supported(E, K)
+        ]
+        if skipped:
+            print(
+                "Skipping index_shuffling (num_experts, top_k) = "
+                f"{skipped}: not supported on ROCm."
+            )
         for T, E, K in itertools.product(Ts, Es, Ks):
-            bench_topk_index_shuffling(T, E, K)
+            if _index_shuffling_supported(E, K):
+                _run_case(bench_topk_index_shuffling, T, E, K)
 
     EPs = [2, 16]
     Ts = [32, 128, 2048, 4096, 8192, 16384]
@@ -385,29 +415,43 @@ def main(kernels: Optional[str]):
 
     if should_bench_kernel(combine_shuffling):
         for T, D, E, EP, p, b in itertools.product(Ts, Ds, Es, EPs, padded, balanced):
-            bench_combine_or_split_shuffling(
-                T, D, E, EP, p, b, is_combine_shuffling=True
+            _run_case(
+                bench_combine_or_split_shuffling,
+                T,
+                D,
+                E,
+                EP,
+                p,
+                b,
+                is_combine_shuffling=True,
             )
 
     if should_bench_kernel(split_shuffling):
         for T, D, E, EP, p, b in itertools.product(Ts, Ds, Es, EPs, padded, balanced):
-            bench_combine_or_split_shuffling(
-                T, D, E, EP, p, b, is_combine_shuffling=False
+            _run_case(
+                bench_combine_or_split_shuffling,
+                T,
+                D,
+                E,
+                EP,
+                p,
+                b,
+                is_combine_shuffling=False,
             )
 
     # Activations
     Ts = [1, 128, 2048, 4096, 8192, 16384]
     if should_bench_kernel(silu_mul):
         for T, D in itertools.product(Ts, Ds):
-            bench_silu_mul(T, D, quantize=False)
+            _run_case(bench_silu_mul, T, D, quantize=False)
 
     if should_bench_kernel(silu_mul_quant):
         for T, D in itertools.product(Ts, Ds):
-            bench_silu_mul(T, D, quantize=True)
+            _run_case(bench_silu_mul, T, D, quantize=True)
 
     if should_bench_kernel(scatter_add_padded_tokens):
         for T, D, EP in itertools.product(Ts, Ds, [2, 16]):
-            bench_scatter_add_padded_tokens(T, 128, EP, D, K=4)
+            _run_case(bench_scatter_add_padded_tokens, T, 128, EP, D, K=4)
 
 
 if __name__ == "__main__":
