@@ -159,6 +159,7 @@ __configure_mslk_test_rocm () {
     ./quantize/fp8_quantize_test.py
   )
   export explicitly_enabled_tests=(
+    ./attention/fmha/aiter_fmha_test.py
     ./attention/fmha/flydsl_backward_gfx950_test.py
     ./attention/flydsl/pa_decode_fp8_test.py
     ./attention/dispatch_test.py
@@ -175,6 +176,7 @@ __configure_mslk_test_rocm () {
   # off, so MSLK's own paths are tested as users without aiter get them.
   export no_aiter_tests=(
     ./aiter/routing_test.py
+    ./attention/fmha/aiter_fmha_test.py
     ./attention/hstu/*_test.py
   )
 }

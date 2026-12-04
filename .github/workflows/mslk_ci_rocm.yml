@@ -48,6 +48,10 @@ on:
       - 'mslk/attention/fmha/flydsl_splitk.py'
       - 'mslk/attention/fmha/flydsl.py'
       - 'test/attention/fmha/**'
+      # fmha's aiter backend and its routing
+      - 'mslk/attention/fmha/rocm_aiter.py'
+      - 'mslk/attention/fmha/dispatch.py'
+      - 'mslk/attention/fmha/routing/**'
       # HSTU ops: API, backend routing and tables, their aiter backends,
       # and the FlyDSL kernels' tests
       - 'mslk/attention/hstu/**'
