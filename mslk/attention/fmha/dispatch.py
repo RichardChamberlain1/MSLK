@@ -18,10 +18,18 @@ from typing import Any, List, Optional, Sequence, Tuple, Type, TypeVar
 import torch
 from torch._utils_internal import justknobs_check
 
-from . import attn_bias, ck, cutlass, flash, flash3, flash_mtia, flydsl, triton_splitk
+from . import (
+    attn_bias,
+    ck,
+    cutlass,
+    flash,
+    flash3,
+    flash_mtia,
+    flydsl,
+    rocm_aiter,
+    triton_splitk,
+)
 from .common import AttentionBwOpBase, AttentionFwOpBase, Inputs
-
-from . import rocm_aiter
 
 T = TypeVar("T", Type[AttentionFwOpBase], Type[AttentionBwOpBase])
 
