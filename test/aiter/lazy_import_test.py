@@ -32,6 +32,9 @@ class LazyAiterImportTest(unittest.TestCase):
             "mslk.attention.aiter.paged_attention_decode_fp8",
             "mslk.attention.dispatch.paged_attention_decode_fp8",
             "mslk.attention.flydsl.decode.pa_decode_fp8_dispatch",
+            "mslk.attention.fmha.rocm_aiter",
+            "mslk.attention.fmha.dispatch",
+            "mslk.attention.dispatch.fmha",
             "mslk.quantize",
             "mslk.quantize.triton.fp8_quantize",
             "mslk.quantize.aiter.quantize_fp8_tensor",
@@ -40,6 +43,9 @@ class LazyAiterImportTest(unittest.TestCase):
             imported = importlib.import_module(module)
             if module == "mslk.attention.dispatch.paged_attention_decode_fp8":
                 self.assertTrue(imported.ROUTING.table.rows)
+            if module == "mslk.attention.dispatch.fmha":
+                # The table loads from its new package without importing aiter.
+                self.assertTrue(imported._load_table().rows)
 
         for op in ("f8f8bf16_rowwise_preshuffle", "f8f8f16_rowwise_preshuffle"):
             routing = importlib.import_module(f"mslk.gemm.dispatch.{op}").ROUTING
