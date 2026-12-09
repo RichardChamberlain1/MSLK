@@ -8,7 +8,7 @@
 
 Compares MSLK's kernels (the CK/FlyDSL priority list) with AITER's flash
 attention on the shapes in ``bench/aiter/untuned/fmha.csv`` and updates
-``mslk/attention/fmha/routing/tables/fmha.csv`` (see :mod:`mslk.aiter.tuning`).
+``mslk/attention/dispatch/tables/fmha.csv`` (see :mod:`mslk.aiter.tuning`).
 Needs the pinned aiter and a gfx950 GPU.
 
 Each shape is timed at ``seqlen_q_p2`` queries and ``seqlen_kv_max`` keys, BMHK
@@ -42,12 +42,12 @@ import torch
 from mslk.aiter import tuning
 from mslk.aiter.tuning import OpTuner, Row
 from mslk.attention import fmha
+from mslk.attention.dispatch.fmha import BACKENDS, BUCKET_COLUMN, KEY_COLUMNS, OP
 from mslk.attention.fmha import flydsl
 from mslk.attention.fmha.attn_bias import (
     LowerTriangularFromBottomRightMask,
     LowerTriangularMask,
 )
-from mslk.attention.fmha.routing.fmha import BACKENDS, BUCKET_COLUMN, KEY_COLUMNS, OP
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -180,7 +180,5 @@ if __name__ == "__main__":
     tuning.main(
         FmhaTuner(),
         untune_file=str(REPO / "bench" / "aiter" / "untuned" / "fmha.csv"),
-        tune_file=str(
-            REPO / "mslk" / "attention" / "fmha" / "routing" / "tables" / "fmha.csv"
-        ),
+        tune_file=str(REPO / "mslk" / "attention" / "dispatch" / "tables" / "fmha.csv"),
     )

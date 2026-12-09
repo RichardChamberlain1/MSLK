@@ -4,7 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""OpRouting for FMHA: selects AITER for shapes where it is faster.
+"""Which backend serves the dense FMHA forward and backward on ROCm: AITER for
+the shapes where it is faster, MSLK's CK/FlyDSL ops otherwise.
+
+Unlike the HSTU modules here, FMHA is not routed by an ``OpRouting``:
+:mod:`mslk.attention.fmha.dispatch` asks :func:`should_use_aiter` whether to
+put :mod:`mslk.attention.fmha.rocm_aiter`'s op first in its priority list.
+``force_backend("fmha", ...)`` and ``MSLK_DISABLE_AITER_OPS=fmha`` apply.
 
 The tuning table (``tables/fmha.csv``) is written by ``bench/aiter/tune_fmha.py``.
 Forward and backward are routed separately (``direction``). A row is keyed by
@@ -40,7 +46,7 @@ BUCKET_COLUMN: str = "seqlen_kv_max"
 @functools.lru_cache(maxsize=1)
 def _load_table() -> ShapeTable:
     return ShapeTable.from_package(
-        "mslk.attention.fmha.routing",
+        "mslk.attention.dispatch",
         "tables/fmha.csv",
         key_columns=KEY_COLUMNS,
         bucket_column=BUCKET_COLUMN,

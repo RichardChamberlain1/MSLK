@@ -7,7 +7,7 @@
 
 AITER's ``flash_attn_func`` provides high-performance flash attention on
 gfx950 (MI350X).  Integrated via ``OpRouting`` (``mslk/aiter/routing.py``):
-the tuning table at ``mslk/attention/fmha/routing/tables/fmha.csv``
+the tuning table at ``mslk/attention/dispatch/tables/fmha.csv``
 selects AITER for shapes where it is faster than CK/FlyDSL.  Also
 available for explicit use via ``op=rocm_aiter.FwOp``.
 

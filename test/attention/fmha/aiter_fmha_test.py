@@ -129,7 +129,7 @@ class TestAiterFmhaNotSupported:
 
 
 def test_seqlen_q_bucket():
-    from mslk.attention.fmha.routing.fmha import seqlen_q_p2
+    from mslk.attention.dispatch.fmha import seqlen_q_p2
 
     assert [seqlen_q_p2(n) for n in (1, 16, 17, 32, 33, 224, 2200)] == [
         16,
@@ -143,7 +143,7 @@ def test_seqlen_q_bucket():
 
 
 def test_batch_heads_bucket():
-    from mslk.attention.fmha.routing.fmha import batch_heads_max
+    from mslk.attention.dispatch.fmha import batch_heads_max
 
     assert [
         batch_heads_max(n) for n in (1, 64, 65, 96, 97, 700, 769, 1200, 1537, 9000)
@@ -153,7 +153,7 @@ def test_batch_heads_bucket():
 def test_causal_routes_only_within_tuned_lengths(monkeypatch):
     import mslk.aiter.common as common
     import mslk.aiter.routing as routing
-    from mslk.attention.fmha.routing import fmha as fmha_routing
+    from mslk.attention.dispatch import fmha as fmha_routing
 
     monkeypatch.setattr(common, "is_aiter_available", lambda: True)
     monkeypatch.setattr(common, "is_aiter_enabled", lambda op: True)

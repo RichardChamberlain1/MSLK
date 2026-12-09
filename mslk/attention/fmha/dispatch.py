@@ -223,7 +223,7 @@ def _routed_to_aiter(direction: str, inp: Inputs) -> bool:
     ):
         return False
     try:
-        from .routing.fmha import should_use_aiter
+        from mslk.attention.dispatch.fmha import should_use_aiter
     except ImportError:
         return False
     return should_use_aiter(
