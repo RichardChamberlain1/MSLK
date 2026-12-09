@@ -5,17 +5,16 @@
 # LICENSE file in the root directory of this source tree.
 """AITER flash-attention FwOp/BwOp for MSLK's fmha dispatch.
 
-AITER's ``flash_attn_func`` provides high-performance flash attention on
-gfx950 (MI350X).  Integrated via ``OpRouting`` (``mslk/aiter/routing.py``):
-the tuning table at ``mslk/attention/dispatch/tables/fmha.csv``
-selects AITER for shapes where it is faster than CK/FlyDSL.  Also
-available for explicit use via ``op=rocm_aiter.FwOp``.
+Wraps AITER's ``flash_attn_func`` on gfx950 (MI350X). On ROCm, the fmha
+dispatch puts these ops first in its priority list for the shapes where the
+tuning table ``mslk/attention/dispatch/tables/fmha.csv`` (looked up by
+:mod:`mslk.attention.dispatch.fmha`) names AITER; other shapes keep MSLK's
+CK/FlyDSL ops. They can also be selected explicitly, e.g.
+``op=rocm_aiter.FwOp``.
 
 First-use latency: the pinned AITER build (``noprebuild``) JIT-compiles
 CK/ASM modules with ``hipcc`` on first call (~60-70s per kernel config).
 Warm up before CUDA-graph capture.
-
-Template: ``mslk/attention/fmha/flydsl.py`` (FwOp/BwOp pattern).
 """
 
 from typing import Any, Iterable, List, Mapping, Optional, Set, Tuple
@@ -29,10 +28,9 @@ from .common import AttentionBwOpBase, AttentionFwOpBase, Context, Gradients, In
 def _is_aiter_fmha_available() -> bool:
     try:
         from mslk.aiter.common import is_aiter_available
-
-        return is_aiter_available()
-    except Exception:
+    except ImportError:
         return False
+    return is_aiter_available()
 
 
 def _check_aiter(reasons: List[str]) -> bool:
