@@ -1996,23 +1996,30 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         cls.device = "cuda"
         from mslk.gemm.flydsl.bf16i4bf16_dispatch import (
             _device_arch,
+            call_error,
             default_tile_config,
-            is_supported,
             launch,
             next_pow2,
             SCALE_DTYPES,
         )
-        from mslk.gemm.flydsl.bf16i4bf16_layout import reorder_int4_for_mfma
+        from mslk.quantize.shuffle import int4_mfma_weight_error, preshuffle_int4_mfma
         from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise
 
         cls.arch = _device_arch(torch.device(cls.device))
-        cls.is_supported = staticmethod(is_supported)
+        cls.weight_error = staticmethod(int4_mfma_weight_error)
+        cls.call_error = staticmethod(call_error)
         cls.default_tile_config = staticmethod(default_tile_config)
         cls.launch = staticmethod(launch)
         cls.next_pow2 = staticmethod(next_pow2)
         cls.scale_dtypes = SCALE_DTYPES
-        cls.reorder_weight = staticmethod(reorder_int4_for_mfma)
+        cls.reorder_weight = staticmethod(preshuffle_int4_mfma)
         cls.matmul_triton = staticmethod(matmul_bf16i4_rowwise)
+
+    def _flydsl_serves(self, x, wq, w_scale, w_zp) -> bool:
+        return (
+            self.weight_error(wq, w_scale) is None
+            and self.call_error(x, w_scale, w_zp) is None
+        )
 
     def _make_operands(
         self,
@@ -2118,7 +2125,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             x_shape, N, group_size, scale_dtype
         )
         self.assertTrue(
-            self.is_supported(x, wq, w_scale, w_zp, group_size),
+            self._flydsl_serves(x, wq, w_scale, w_zp),
             f"{name}: expected the FlyDSL kernel to serve this call",
         )
         op = getattr(torch.ops.mslk, op_name)
@@ -2131,7 +2138,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         x, _, wq, w_scale, w_zp = self._make_operands(
             (64, 512), 100, 128, torch.float32
         )
-        self.assertFalse(self.is_supported(x, wq, w_scale, w_zp, 128))
+        self.assertFalse(self._flydsl_serves(x, wq, w_scale, w_zp))
         y_op = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
         y_triton = self.matmul_triton(x, wq, w_scale, w_zp)
         torch.testing.assert_close(y_op, y_triton, atol=0.0, rtol=0.0)
@@ -2139,13 +2146,13 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
     def test_weight_row_block_past_int32_extent_unsupported(self) -> None:
         # At K = 2^28 one 16-row block of the reordered weight is 2^31 bytes, an
         # extent FlyDSL cannot pass, although every operand is below 4 GiB.
-        # Only is_supported is called, so the tensors are never read.
+        # Only the checks run, so the tensors are never read.
         N, K, group_size = 8, 2**28, 128
         x = torch.empty((1, K), dtype=torch.bfloat16, device=self.device)
         wq = torch.empty((N, K // 2), dtype=torch.int8, device=self.device)
         w_scale = torch.empty((K // group_size, N), device=self.device)
         w_zp = torch.empty((K // group_size, N), device=self.device)
-        self.assertFalse(self.is_supported(x, wq, w_scale, w_zp, group_size))
+        self.assertFalse(self._flydsl_serves(x, wq, w_scale, w_zp))
 
     def test_inference_mode_weight(self) -> None:
         # Serving code builds weights under inference mode.
@@ -2185,7 +2192,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         ).contiguous()
         w_zp = (torch.randn(num_groups, N, device=self.device) * 0.01).contiguous()
         x = torch.randn(1, K, dtype=torch.bfloat16, device=self.device) * 0.1
-        self.assertTrue(self.is_supported(x, wq, w_scale, w_zp, group_size))
+        self.assertTrue(self._flydsl_serves(x, wq, w_scale, w_zp))
 
         y = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
 

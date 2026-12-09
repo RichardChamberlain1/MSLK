@@ -21,9 +21,8 @@ from mslk.gemm.triton.fp8_gemm import matmul_fp8_block, matmul_fp8_row, to_mxfp8
 if is_flydsl_available():
     from mslk.gemm.flydsl.bf16i4bf16_dispatch import (
         bf16i4bf16_rowwise_flydsl,
-        is_supported as bf16i4bf16_flydsl_is_supported,
+        call_error as bf16i4bf16_flydsl_call_error,
     )
-    from mslk.gemm.flydsl.bf16i4bf16_layout import reorder_int4_for_mfma
     from mslk.gemm.flydsl.preshuffle_gemm import (
         flydsl_preshuffle,
         flydsl_preshuffle_batched_gemm,
@@ -31,9 +30,11 @@ if is_flydsl_available():
     )
 from mslk.gemm.triton.grouped_gemm import grouped_gemm, grouped_gemm_fp8_rowwise
 from mslk.quantize.shuffle import (
+    int4_mfma_weight_error,
     int4_row_quantize_zp,
     pack_int4,
     preshuffle_b_mfma,
+    preshuffle_int4_mfma,
     quantize_int4_preshuffle,
 )
 from mslk.quantize.triton.fp4_quantize import (
@@ -2207,17 +2208,16 @@ class BF16Int4RowwiseFlyDSL(CutlassBF16Int4Rowwise):
 
     def quantize(self, x, w):
         x, wq, w_scale, w_zp = super().quantize(x, w)
-        group_size = x.shape[-1] // w_scale.shape[0]
         # Checked once here rather than in compute: compute always receives the
         # tensors returned below, and keeping it free of host-side checks keeps
         # them out of the timed calls when CUDA graphs are off.
-        if not bf16i4bf16_flydsl_is_supported(x, wq, w_scale, w_zp, group_size):
-            raise ValueError(
-                f"FlyDSL BF16xINT4 does not support x {tuple(x.shape)}, "
-                f"w {tuple(wq.shape)}, group_size {group_size}"
-            )
+        error = int4_mfma_weight_error(wq, w_scale) or bf16i4bf16_flydsl_call_error(
+            x, w_scale, w_zp
+        )
+        if error is not None:
+            raise ValueError(f"FlyDSL BF16xINT4 cannot run this shape: {error}")
         # Reorder the weight now, outside the timed region.
-        return x, reorder_int4_for_mfma(wq), w_scale, w_zp
+        return x, preshuffle_int4_mfma(wq), w_scale, w_zp
 
     def compute(self, x, wq, w_scale, w_zp):
         group_size = x.shape[-1] // w_scale.shape[0]

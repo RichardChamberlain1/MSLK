@@ -8,10 +8,10 @@
 
 """Host dispatch for the FlyDSL BF16 x INT4 rowwise GEMM.
 
-The op modules call ``is_supported`` to decide between this kernel and Triton,
-then ``bf16i4bf16_rowwise_flydsl`` to run it on a weight already in the kernel's
-reordered layout. This module checks the operand contract, picks the tile, and
-launches.
+The op modules check the weight with ``int4_mfma_weight_error`` (in
+mslk.quantize.shuffle, shared with the producer) and the call with
+``call_error``, then run ``bf16i4bf16_rowwise_flydsl`` on a weight already in
+the kernel's reordered layout. This module picks the tile and launches.
 
 Tile selection goes through mslk.flydsl.autotune, as for the grouped GEMM
 (grouped_dispatch.py): tuning runs only when MSLK_AUTOTUNE_ENABLE is set, and
@@ -26,34 +26,20 @@ Tensor contract (bf16i4bf16_gemm.py):
 """
 
 import functools
+from typing import Optional
 
 import torch
 from mslk.flydsl.autotune import next_pow2, prune_by_divisibility, tunable
 from mslk.flydsl.jit import run_compiled
-from mslk.gemm.flydsl.bf16i4bf16_layout import cached_layout
+from mslk.quantize.shuffle import (
+    BUFFER_LIMIT_BYTES,
+    INT4_MFMA_LARGEST_TILE_M,
+    int4_mfma_layout,
+)
 
 SUPPORTED_ARCHS = ("gfx942", "gfx950")
 
-# The kernel's K granularity: a weight window is 128 k, and the last one may be a
-# half window. group_size has to be a multiple of it too, so that a scale group
-# never splits a half window.
-K_GRANULE = 64
-
-# The reordered weight pads N to 16 rows, and the store masks the tail, so N
-# itself only needs to be a multiple of 8 (one 16-byte bf16 store per lane pair).
-N_GRANULE = 8
-WEIGHT_ROW_PADDING = 16
-
 SCALE_DTYPES = {torch.bfloat16: "bf16", torch.float32: "f32"}
-
-#: What one AMD buffer descriptor can address: num_records and the voffset a
-#: buffer_load adds are both 32-bit, so every operand must stay below this.
-BUFFER_LIMIT_BYTES = 1 << 32
-
-# FlyDSL's argument marshalling packs each tensor extent as int32. The reordered
-# weight goes to the kernel as one row per 16-row block (16 * K / 2 bytes), so
-# that row must stay below this.
-EXTENT_LIMIT = 1 << 31
 
 # Untuned tiles, measured on gfx950 at N = 13312, K 6656 and 16384.
 # Decode (M <= 128) has too few output tiles for 256 CUs, so its default takes
@@ -82,9 +68,12 @@ UNROLLED_K_LOOP_TILE_K = 64
 # that only at tile_k = 128.
 SMALLEST_TILE_M = 16
 SMALLEST_TILE_M_TILE_K = 128
-LARGEST_TILE_M = 256
+LARGEST_TILE_M = INT4_MFMA_LARGEST_TILE_M
 
 _CANDIDATE_TILE_M = (16, 32, 64, 128, 256)
+# The producer's per-tile byte bound (int4_mfma_shape_error) is evaluated at
+# LARGEST_TILE_M, so no candidate may exceed it.
+assert max(_CANDIDATE_TILE_M) <= LARGEST_TILE_M
 _CANDIDATE_TILE_N = (64, 128, 256)
 _CANDIDATE_TILE_K = (64, 128)
 # Swept as in grouped_dispatch (_WAVES_PER_EU, _WAVE_GRIDS): 0 leaves the
@@ -216,55 +205,34 @@ def _unused_m_sizes(device: torch.device) -> torch.Tensor:
     return torch.zeros((1,), dtype=torch.int64, device=device)
 
 
-def _operand_bytes(m: int, n: int, k: int, group_size: int, scale_bytes: int) -> dict:
-    """Bytes each operand spans, for the buffer-descriptor limit."""
-    n_padded = -(-n // WEIGHT_ROW_PADDING) * WEIGHT_ROW_PADDING
-    return {
-        "x": m * k * 2,
-        "out": m * n * 2,
-        "w (reordered)": n_padded * k // 2,
-        "scale": (k // group_size) * n * scale_bytes,
-    }
+def call_error(
+    x: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor
+) -> Optional[str]:
+    """Why bf16i4_gemm cannot run this call, or None if it can.
 
-
-def is_supported(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    scale: torch.Tensor,
-    zero: torch.Tensor,
-    group_size: int,
-) -> bool:
-    """True when the FlyDSL kernel can run this call; otherwise the caller uses Triton."""
+    Checks what only a call has: the device, the activation and the zero point.
+    The weight's own limits are ``int4_mfma_weight_error``'s.
+    """
     if not (x.is_cuda and torch.version.hip is not None):
-        return False
-    if _device_arch(x.device) not in SUPPORTED_ARCHS:
-        return False
+        return "the activation is not on a ROCm GPU"
+    arch = _device_arch(x.device)
+    if arch not in SUPPORTED_ARCHS:
+        return f"{arch} is not one of {SUPPORTED_ARCHS}"
     if x.dtype != torch.bfloat16 or x.dim() not in (2, 3):
-        return False
-    if w.dtype != torch.int8 or w.dim() != 2:
-        return False
-    if scale.dtype not in SCALE_DTYPES or zero.dtype != scale.dtype:
-        return False
+        return f"the activation must be bf16 [M, K] or [B, M, K], got {x.dtype} {list(x.shape)}"
+    if zero.dtype != scale.dtype or zero.shape != scale.shape:
+        return (
+            f"the zero point {zero.dtype} {list(zero.shape)} does not match "
+            f"the scale {scale.dtype} {list(scale.shape)}"
+        )
     k = x.shape[-1]
-    n = w.shape[0]
     m = x.numel() // k if k else 0
-    if w.shape[1] * 2 != k:
-        return False
-    if k % K_GRANULE != 0 or n % N_GRANULE != 0:
-        return False
-    if group_size <= 0 or group_size % K_GRANULE != 0 or k % group_size != 0:
-        return False
-    expected_scale_shape = (k // group_size, n)
-    if (
-        tuple(scale.shape) != expected_scale_shape
-        or tuple(zero.shape) != expected_scale_shape
-    ):
-        return False
-    if cached_layout(n, k).row_block_bytes >= EXTENT_LIMIT:
-        return False
-    scale_bytes = scale.element_size()
-    operand_bytes = _operand_bytes(m, n, k, group_size, scale_bytes)
-    return all(nbytes < BUFFER_LIMIT_BYTES for nbytes in operand_bytes.values())
+    n = scale.shape[-1]
+    whole_tensor_bytes = {"activation": m * k * 2, "output": m * n * 2}
+    for operand, nbytes in whole_tensor_bytes.items():
+        if nbytes >= BUFFER_LIMIT_BYTES:
+            return f"the {operand} ({nbytes} B) reaches 4 GiB"
+    return None
 
 
 def launch(
@@ -317,11 +285,11 @@ def launch(
         roll_k=roll_k,
     )
     # Every operand is addressed as flat bytes by the kernel, so its shape only
-    # has to keep each extent below EXTENT_LIMIT. x, out, scale and zero go in
-    # their natural shape; the reordered weight, flat as built, goes as one row
-    # per 16-row block, which is_supported keeps below the limit.
+    # has to keep each extent below 2^31. x, out, scale and zero go in
+    # their natural shape; the reordered weight goes as one row per 16-row
+    # block, which int4_mfma_shape_error keeps below the limit.
     weight_row_blocks = w_reordered.view(torch.int8).view(
-        -1, cached_layout(n, k).row_block_bytes
+        -1, int4_mfma_layout(n, k).row_block_bytes
     )
     run_compiled(
         launcher,
@@ -357,7 +325,7 @@ def bf16i4bf16_rowwise_flydsl(
     zero: torch.Tensor,
     group_size: int,
 ) -> torch.Tensor:
-    """out = x @ dequant(w).T in bf16, for a call ``is_supported`` accepted.
+    """out = x @ dequant(w).T in bf16, for a call the checks accepted.
 
     ``w`` is the reordered weight; N is the scale's last dimension, since the
     weight's leading dimension is ceil(N / 16). Returns [M, N], or [B, M, N]

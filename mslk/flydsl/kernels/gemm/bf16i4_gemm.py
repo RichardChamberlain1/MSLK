@@ -10,7 +10,7 @@ Derived from the grouped GEMM (fp8_grouped_gemm.py). The A path -- global loads
 into registers, an XOR-swizzled LDS tile, 16-byte LDS reads per lane --, the
 MFMA issue, the group resolution and the epilogue are that kernel's bf16 path,
 reused through fp8_grouped_gemm_common. B is different: INT4 weights reordered
-by mslk/gemm/flydsl/bf16i4bf16_layout.py are loaded straight from HBM into
+by preshuffle_int4_mfma (mslk/quantize/shuffle.py) are loaded straight from HBM into
 registers, one 128-k window per wave and 16-column block, and dequantised in
 registers just before the MFMA. See bf16i4_gemm_common.py.
 

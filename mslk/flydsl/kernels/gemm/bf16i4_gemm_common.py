@@ -8,7 +8,7 @@
 
 The kernel takes its A path, its MFMA issue and its epilogue from the grouped
 GEMM (fp8_grouped_gemm_common.py). What it adds is the B side: INT4 weights in
-the layout of mslk/gemm/flydsl/bf16i4bf16_layout.py, loaded straight from HBM
+the layout of preshuffle_int4_mfma (mslk/quantize/shuffle.py), loaded straight from HBM
 into registers one 128-k window at a time, and the per-group scale and zero
 each weight is dequantised with.
 
