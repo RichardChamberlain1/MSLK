@@ -6,23 +6,26 @@
 
 # pyre-unsafe
 
-"""Host dispatch for the FlyDSL BF16 x INT4 rowwise GEMM.
+"""Host dispatch for the FlyDSL BF16 x INT4 GEMM behind the _shuffled ops.
 
-The op modules check the weight with ``int4_mfma_weight_error`` (in
-mslk.quantize.shuffle, shared with the producer) and the call with
-``call_error``, then run ``bf16i4bf16_rowwise_flydsl`` on a weight already in
-the kernel's reordered layout. This module picks the tile and launches.
+The op layer checks the weight with ``int4_mfma_shape_error`` and
+``preshuffle_i4_reorders`` (in mslk.quantize.shuffle, shared with the
+producer) and the call with
+``call_error``, then runs ``bf16i4bf16_shuffled_flydsl``, its ``_batched`` or
+its ``_grouped`` variant on a weight already in the kernel's reordered layout.
+This module picks the tile and launches.
 
 Tile selection goes through mslk.flydsl.autotune, as for the grouped GEMM
 (grouped_dispatch.py): tuning runs only when MSLK_AUTOTUNE_ENABLE is set, and
 otherwise the default comes from ``default_tile_config``, which depends on M.
 
-Tensor contract (bf16i4bf16_gemm.py):
-  x     : [M, K] or [B, M, K] bf16
+Tensor contract (2D; the batched and grouped variants add a leading B or G
+to w, scale and zero, and the grouped one takes int64 m_sizes [G]):
+  x     : [..., K] bf16
   w     : [ceil(N / 16), 8 * K] int8, the reordered INT4 weight
   scale : [K / group_size, N] bf16 or fp32
   zero  : same shape and dtype as scale
-  out   : [M, N] or [B, M, N] bf16
+  out   : [..., N] bf16
 """
 
 import functools
@@ -119,7 +122,7 @@ CANDIDATE_TILES = _ROLLED_CANDIDATE_TILES + _UNROLLED_CANDIDATE_TILES
 _prune_by_divisibility = prune_by_divisibility({"tile_n": "n", "tile_k": "k"})
 # The architecture is not in the key because FlyDSL's tuning cache already
 # records the device.
-_KEY = ["m_bucket", "n", "k", "group_size", "scale_dtype"]
+_KEY = ["m_bucket", "n", "k", "group_size", "scale_dtype", "num_groups", "layout"]
 
 
 def unrolled_k_loop_measured_faster(
@@ -239,6 +242,9 @@ def launch(
     k,
     group_size,
     scale_dtype,
+    num_groups=1,
+    layout="batched",
+    m_sizes=None,
     *,
     tile_m,
     tile_n,
@@ -250,20 +256,29 @@ def launch(
 ):
     """Compile (cached) and launch the kernel for one tile config.
 
-    ``x`` is [M, K] and ``out`` [M, N]. ``m_bucket``, ``n``, ``k``,
-    ``group_size`` and ``scale_dtype`` form the autotune key; ``m_bucket``
-    also selects the default tile. The wave defaults (a 1x4 grid, occupancy
-    left to the compiler) are what the untuned path runs; ``roll_k`` comes
-    from the tile config, defaulting to the rolled loop.
+    ``x`` is [M_total, K] and ``out`` [M_total, N]: one GEMM, ``num_groups``
+    equal slabs ("batched"), or groups packed along M with row counts in
+    ``m_sizes`` ("sizes"). ``m_bucket`` (rows per group, rounded up to a power
+    of two), ``n``, ``k``, ``group_size``, ``scale_dtype``, ``num_groups`` and
+    ``layout`` form the autotune key; ``m_bucket`` also selects the default
+    tile. The wave defaults (a 1x4 grid, occupancy left to the compiler) are
+    what the untuned path runs; ``roll_k`` comes from the tile config.
     """
     from mslk.flydsl.kernels.gemm.bf16i4_gemm import compile_bf16i4_gemm
 
-    m = x.shape[0]
-    num_m_tiles = -(-m // tile_m)
+    m_total = x.shape[0]
+    if layout == "batched":
+        rows_per_slab = m_total // num_groups
+        num_m_tiles = -(-rows_per_slab // tile_m)
+        m_sizes = _unused_m_sizes(x.device)
+    else:
+        # Each group's last tile may be partial, so one extra tile per group
+        # bounds the count without reading m_sizes on the host.
+        num_m_tiles = m_total // tile_m + num_groups
     launcher = compile_bf16i4_gemm(
         n=n,
         k=k,
-        num_groups=1,
+        num_groups=num_groups,
         group_size=group_size,
         scale_dtype=scale_dtype,
         tile_m=tile_m,
@@ -273,7 +288,7 @@ def launch(
         waves_n=waves_n,
         # 0 means the compiler picks.
         waves_per_eu=None if waves_per_eu <= 0 else waves_per_eu,
-        layout="batched",
+        layout=layout,
         n_padding=(n % tile_n != 0),
         roll_k=roll_k,
     )
@@ -281,7 +296,7 @@ def launch(
     # has to keep each extent below 2^31. x, out, scale and zero go in
     # their natural shape; the reordered weight goes as one row per 16-row
     # block, which int4_mfma_shape_error keeps below the limit.
-    weight_row_blocks = w_reordered.view(torch.int8).view(
+    weight_row_blocks = w_reordered.view(torch.uint8).reshape(
         -1, int4_mfma_layout(n, k).row_block_bytes
     )
     run_compiled(
@@ -291,11 +306,11 @@ def launch(
         weight_row_blocks,
         scale.view(torch.int8),
         zero.view(torch.int8),
-        _unused_m_sizes(x.device),
-        m,
+        m_sizes,
+        m_total,
         n,
         k,
-        1,
+        num_groups,
         num_m_tiles,
         torch.cuda.current_stream(x.device),
     )
@@ -311,41 +326,78 @@ _tuned_launch = tunable(
 )(launch)
 
 
-def bf16i4bf16_rowwise_flydsl(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    scale: torch.Tensor,
-    zero: torch.Tensor,
-    group_size: int,
-) -> torch.Tensor:
-    """out = x @ dequant(w).T in bf16, for a call the checks accepted.
-
-    ``w`` is the reordered weight; N is the scale's last dimension, since the
-    weight's leading dimension is ceil(N / 16). Returns [M, N], or [B, M, N]
-    for a 3D ``x``.
-    """
-    k = x.shape[-1]
-    n = scale.shape[-1]
-    leading_shape = x.shape[:-1]
-    x_rows = x.reshape(-1, k).contiguous()
-    m = x_rows.shape[0]
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    if m == 0 or n == 0:
-        return out.view(*leading_shape, n)
-    if k == 0:
-        # The kernel does not launch, and a contraction over nothing is zero.
-        return out.zero_().view(*leading_shape, n)
-
+def _run(x_rows, w, scale, zero, n, rows_per_group, num_groups, layout, m_sizes):
+    """Launch on [M_total, K] rows into a new [M_total, N] bf16 output."""
+    m_total, k = x_rows.shape
+    out = torch.empty((m_total, n), dtype=torch.bfloat16, device=x_rows.device)
+    if m_total == 0 or n == 0:
+        return out
+    group_size = k // scale.shape[-2]
     _tuned_launch(
         x_rows,
         w,
         scale.contiguous(),
         zero.contiguous(),
         out,
-        next_pow2(m),
+        next_pow2(max(1, rows_per_group)),
         n,
         k,
         group_size,
         SCALE_DTYPES[scale.dtype],
+        num_groups,
+        layout,
+        m_sizes,
     )
-    return out.view(*leading_shape, n)
+    return out
+
+
+def bf16i4bf16_shuffled_flydsl(
+    x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor
+) -> torch.Tensor:
+    """x [..., K] @ dequant(w).T -> [..., N] bf16, w reordered [ceil(N/16), 8K].
+
+    N is the scale's last dimension, since the weight's leading dimension is
+    ceil(N / 16).
+    """
+    k = x.shape[-1]
+    n = scale.shape[-1]
+    x_rows = x.reshape(-1, k).contiguous()
+    out = _run(x_rows, w, scale, zero, n, x_rows.shape[0], 1, "batched", None)
+    return out.view(*x.shape[:-1], n)
+
+
+def bf16i4bf16_shuffled_batched_flydsl(
+    x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor
+) -> torch.Tensor:
+    """x [B, M, K] against B reordered weights [B, ceil(N/16), 8K] -> [B, M, N].
+
+    The scale and zero are [B, K/g, N]; each batch element is one slab of the
+    kernel's "batched" layout.
+    """
+    batch, m, k = x.shape
+    n = scale.shape[-1]
+    x_rows = x.reshape(-1, k).contiguous()
+    out = _run(x_rows, w, scale, zero, n, m, batch, "batched", None)
+    return out.view(batch, m, n)
+
+
+def bf16i4bf16_shuffled_grouped_flydsl(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    m_sizes: torch.Tensor,
+) -> torch.Tensor:
+    """x [M_total, K], groups packed along M with int64 row counts ``m_sizes``
+    [G] on the GPU, against G reordered weights [G, ceil(N/16), 8K] ->
+    [M_total, N]. Rows past sum(m_sizes) are not written.
+
+    m_sizes is read on the device only, so the call can be captured in a graph.
+    """
+    m_total, k = x.shape
+    num_groups = w.shape[0]
+    n = scale.shape[-1]
+    rows_per_group = m_total // num_groups if num_groups else 0
+    return _run(
+        x.contiguous(), w, scale, zero, n, rows_per_group, num_groups, "sizes", m_sizes
+    )

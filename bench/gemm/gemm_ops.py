@@ -20,7 +20,7 @@ from mslk.gemm.triton.fp8_gemm import matmul_fp8_block, matmul_fp8_row, to_mxfp8
 
 if is_flydsl_available():
     from mslk.gemm.flydsl.bf16i4bf16_dispatch import (
-        bf16i4bf16_rowwise_flydsl,
+        bf16i4bf16_shuffled_flydsl,
         call_error as bf16i4bf16_flydsl_call_error,
     )
     from mslk.gemm.flydsl.preshuffle_gemm import (
@@ -2220,8 +2220,7 @@ class BF16Int4RowwiseFlyDSL(CutlassBF16Int4Rowwise):
         return x, preshuffle_int4_mfma(wq), w_scale, w_zp
 
     def compute(self, x, wq, w_scale, w_zp):
-        group_size = x.shape[-1] // w_scale.shape[0]
-        return bf16i4bf16_rowwise_flydsl(x, wq, w_scale, w_zp, group_size)
+        return bf16i4bf16_shuffled_flydsl(x, wq, w_scale, w_zp)
 
     @property
     def supported_accelerators(self) -> set[Accelerator]:

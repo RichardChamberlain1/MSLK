@@ -411,15 +411,9 @@ if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled"):
         assert (x_dims == 2 or x_dims == 3) and (w_dims == 2), (
             "The dim of XQ must be 2 or 3, and dim of WQ must be 2"
         )
-        if x_dims == 2:
-            M = X.shape[0]
-            N = W.shape[0]
-            return torch.empty((M, N), dtype=torch.bfloat16, device=X.device)
-        else:
-            B = X.shape[0]
-            M = X.shape[1]
-            N = W.shape[0]
-            return torch.empty((B, M, N), dtype=torch.bfloat16, device=X.device)
+        # N from the scale: on ROCm the weight is [ceil(N/16), 8K].
+        N = w_scale_group.shape[-1]
+        return X.new_empty((*X.shape[:-1], N), dtype=torch.bfloat16)
 
 
 if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled_batched"):
@@ -433,7 +427,7 @@ if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled_batched"):
     ) -> torch.Tensor:
         B = X.shape[0]
         M = X.shape[1]
-        N = W.shape[1]
+        N = w_scale_group.shape[-1]
         return torch.empty((B, M, N), dtype=torch.bfloat16, device=X.device)
 
 
@@ -448,7 +442,7 @@ if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled_grouped"):
         M_sizes: torch.Tensor,
     ) -> torch.Tensor:
         M_total = X.shape[0]
-        N = WQ.shape[1]
+        N = w_scale_group.shape[-1]
         return torch.empty((M_total, N), dtype=torch.bfloat16, device=X.device)
 
 
