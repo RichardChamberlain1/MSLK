@@ -9,8 +9,9 @@
 """Host dispatch for the FlyDSL BF16 x INT4 rowwise GEMM.
 
 The op modules call ``is_supported`` to decide between this kernel and Triton,
-then ``bf16i4bf16_rowwise_flydsl`` to run it. This module checks the operand
-contract, looks up the reordered weight, picks the tile, and launches.
+then ``bf16i4bf16_rowwise_flydsl`` to run it on a weight already in the kernel's
+reordered layout. This module checks the operand contract, picks the tile, and
+launches.
 
 Tile selection goes through mslk.flydsl.autotune, as for the grouped GEMM
 (grouped_dispatch.py): tuning runs only when MSLK_AUTOTUNE_ENABLE is set, and
@@ -18,7 +19,7 @@ otherwise the default comes from ``default_tile_config``, which depends on M.
 
 Tensor contract (bf16i4bf16_gemm.py):
   x     : [M, K] or [B, M, K] bf16
-  w     : [N, K / 2] int8, two INT4 per byte
+  w     : [ceil(N / 16), 8 * K] int8, the reordered INT4 weight
   scale : [K / group_size, N] bf16 or fp32
   zero  : same shape and dtype as scale
   out   : [M, N] or [B, M, N] bf16
@@ -29,7 +30,6 @@ import functools
 import torch
 from mslk.flydsl.autotune import next_pow2, prune_by_divisibility, tunable
 from mslk.flydsl.jit import run_compiled
-from mslk.gemm.flydsl.bf16i4bf16_gemm import reordered_weight
 from mslk.gemm.flydsl.bf16i4bf16_layout import cached_layout
 
 SUPPORTED_ARCHS = ("gfx942", "gfx950")
@@ -359,10 +359,12 @@ def bf16i4bf16_rowwise_flydsl(
 ) -> torch.Tensor:
     """out = x @ dequant(w).T in bf16, for a call ``is_supported`` accepted.
 
-    Returns [M, N], or [B, M, N] for a 3D ``x``.
+    ``w`` is the reordered weight; N is the scale's last dimension, since the
+    weight's leading dimension is ceil(N / 16). Returns [M, N], or [B, M, N]
+    for a 3D ``x``.
     """
     k = x.shape[-1]
-    n = w.shape[0]
+    n = scale.shape[-1]
     leading_shape = x.shape[:-1]
     x_rows = x.reshape(-1, k).contiguous()
     m = x_rows.shape[0]
@@ -375,7 +377,7 @@ def bf16i4bf16_rowwise_flydsl(
 
     _tuned_launch(
         x_rows,
-        reordered_weight(w),
+        w,
         scale.contiguous(),
         zero.contiguous(),
         out,

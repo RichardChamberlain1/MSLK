@@ -7,7 +7,6 @@
 # pyre-ignore-all-errors[56]
 
 import contextlib
-import gc
 import os
 import unittest
 from math import prod, sqrt
@@ -1979,11 +1978,9 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
     torch.ops.mslk.bf16i4bf16_rowwise and bf16i4bf16_shuffled.
 
     The accuracy cases compare against the unquantised x @ w.T at the tolerance
-    of the Triton tests above. The weight-cache test compares against
+    of the Triton tests above. The other cases compare against
     x @ dequant(wq).T at a tight tolerance, with the weights rounded to bf16 as
-    the kernel rounds them (to nearest on gfx950, towards zero on gfx942), since
-    serving another weight's cached copy could hide inside the quantisation
-    error.
+    the kernel rounds them (to nearest on gfx950, towards zero on gfx942).
     """
 
     # Against the unquantised weights: the Triton tests' tolerance.
@@ -2005,7 +2002,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             next_pow2,
             SCALE_DTYPES,
         )
-        from mslk.gemm.flydsl.bf16i4bf16_gemm import reordered_weight
+        from mslk.gemm.flydsl.bf16i4bf16_layout import reorder_int4_for_mfma
         from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise
 
         cls.arch = _device_arch(torch.device(cls.device))
@@ -2014,7 +2011,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         cls.launch = staticmethod(launch)
         cls.next_pow2 = staticmethod(next_pow2)
         cls.scale_dtypes = SCALE_DTYPES
-        cls.reordered_weight = staticmethod(reordered_weight)
+        cls.reorder_weight = staticmethod(reorder_int4_for_mfma)
         cls.matmul_triton = staticmethod(matmul_bf16i4_rowwise)
 
     def _make_operands(
@@ -2150,42 +2147,8 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         w_zp = torch.empty((K // group_size, N), device=self.device)
         self.assertFalse(self.is_supported(x, wq, w_scale, w_zp, group_size))
 
-    def test_weight_cache_reused_address(self) -> None:
-        # A freed weight's address is handed to the next allocation of the same
-        # size; the cache must serve the new weight, not the old one's copy.
-        # The new weight is built as a new tensor over the old one's storage,
-        # which gives it the old address on every allocator.
-        x_shape, N, group_size = (64, 1024), 512, 128
-        x, _, first_wq, first_scale, first_zp = self._make_operands(
-            x_shape, N, group_size, torch.float32
-        )
-        torch.ops.mslk.bf16i4bf16_rowwise(x, first_wq, first_scale, first_zp)
-
-        torch.manual_seed(1)
-        x, w, new_values, w_scale, w_zp = self._make_operands(
-            x_shape, N, group_size, torch.float32
-        )
-        first_address = first_wq.data_ptr()
-        storage = first_wq.untyped_storage()
-        shape, stride = first_wq.shape, first_wq.stride()
-        del first_wq
-        gc.collect()
-        second_wq = torch.empty(0, dtype=torch.int8, device=self.device)
-        second_wq.set_(storage, 0, shape, stride)
-        second_wq.copy_(new_values)
-        self.assertEqual(second_wq.data_ptr(), first_address)
-
-        y = torch.ops.mslk.bf16i4bf16_rowwise(x, second_wq, w_scale, w_zp)
-        self._check_against_dequantised(y, x, second_wq, w_scale, w_zp)
-
-        # A second call with the same weight is served from the cache.
-        self.assertIs(
-            self.reordered_weight(second_wq), self.reordered_weight(second_wq)
-        )
-
     def test_inference_mode_weight(self) -> None:
-        # Serving code builds weights under inference mode; such a tensor has
-        # no version counter for the cache to check.
+        # Serving code builds weights under inference mode.
         with torch.inference_mode():
             x, _, wq, w_scale, w_zp = self._make_operands(
                 (64, 1024), 512, 128, torch.float32
@@ -2193,20 +2156,6 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             self.assertTrue(wq.is_inference())
             y = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
             self._check_against_dequantised(y, x, wq, w_scale, w_zp)
-
-    def test_weight_updated_in_place(self) -> None:
-        # Writing new values into a cached weight must not serve the copy
-        # reordered from the old values.
-        x_shape, N, group_size = (64, 1024), 512, 128
-        x, _, wq, _, _ = self._make_operands(x_shape, N, group_size, torch.float32)
-        _, _, new_values, w_scale, w_zp = self._make_operands(
-            x_shape, N, group_size, torch.float32
-        )
-        torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
-
-        wq.copy_(new_values)
-        y = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
-        self._check_against_dequantised(y, x, wq, w_scale, w_zp)
 
     def test_weight_larger_than_2gib(self) -> None:
         # A reordered weight past 2^31 bytes: the output columns whose weight
@@ -2332,7 +2281,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         y = torch.empty((M, N), dtype=torch.bfloat16, device=self.device)
         self.launch(
             x,
-            self.reordered_weight(wq),
+            self.reorder_weight(wq),
             w_scale,
             w_zp,
             y,

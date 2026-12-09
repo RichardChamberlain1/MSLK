@@ -23,7 +23,7 @@ if is_flydsl_available():
         bf16i4bf16_rowwise_flydsl,
         is_supported as bf16i4bf16_flydsl_is_supported,
     )
-    from mslk.gemm.flydsl.bf16i4bf16_gemm import reordered_weight
+    from mslk.gemm.flydsl.bf16i4bf16_layout import reorder_int4_for_mfma
     from mslk.gemm.flydsl.preshuffle_gemm import (
         flydsl_preshuffle,
         flydsl_preshuffle_batched_gemm,
@@ -2216,9 +2216,8 @@ class BF16Int4RowwiseFlyDSL(CutlassBF16Int4Rowwise):
                 f"FlyDSL BF16xINT4 does not support x {tuple(x.shape)}, "
                 f"w {tuple(wq.shape)}, group_size {group_size}"
             )
-        # Build the kernel's reordered weight now, outside the timed region.
-        reordered_weight(wq)
-        return x, wq, w_scale, w_zp
+        # Reorder the weight now, outside the timed region.
+        return x, reorder_int4_for_mfma(wq), w_scale, w_zp
 
     def compute(self, x, wq, w_scale, w_zp):
         group_size = x.shape[-1] // w_scale.shape[0]
