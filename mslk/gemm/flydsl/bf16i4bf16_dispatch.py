@@ -32,7 +32,6 @@ import torch
 from mslk.flydsl.autotune import next_pow2, prune_by_divisibility, tunable
 from mslk.flydsl.jit import run_compiled
 from mslk.quantize.shuffle import (
-    BUFFER_LIMIT_BYTES,
     INT4_MFMA_LARGEST_TILE_M,
     int4_mfma_layout,
 )
@@ -211,7 +210,8 @@ def call_error(
     """Why bf16i4_gemm cannot run this call, or None if it can.
 
     Checks what only a call has: the device, the activation and the zero point.
-    The weight's own limits are ``int4_mfma_weight_error``'s.
+    The weight's own limits are ``int4_mfma_weight_error``'s; M has none, since
+    the kernel addresses A and the output one tile at a time.
     """
     if not (x.is_cuda and torch.version.hip is not None):
         return "the activation is not on a ROCm GPU"
@@ -225,13 +225,6 @@ def call_error(
             f"the zero point {zero.dtype} {list(zero.shape)} does not match "
             f"the scale {scale.dtype} {list(scale.shape)}"
         )
-    k = x.shape[-1]
-    m = x.numel() // k if k else 0
-    n = scale.shape[-1]
-    whole_tensor_bytes = {"activation": m * k * 2, "output": m * n * 2}
-    for operand, nbytes in whole_tensor_bytes.items():
-        if nbytes >= BUFFER_LIMIT_BYTES:
-            return f"the {operand} ({nbytes} B) reaches 4 GiB"
     return None
 
 

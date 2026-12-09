@@ -44,6 +44,22 @@ SCALE_DTYPES = ("f32", "bf16")
 # into the scale makes fma(q / 16, 16 * s, z) = q * s + z with one rounding.
 GroupParams = namedtuple("GroupParams", ["scale", "zero", "scale_x16"])
 
+# 16 * scale overflows f32 for |scale| > (2 - 2^-23) * 2^123, about 2.13e37, and
+# a zero weight would then dequantize to 0 * inf = NaN. scale_x16 is clamped to
+# the largest finite f32: results are unchanged below that bound and, past it,
+# finite wherever q * s + z is. A NaN scale stays NaN.
+F32_MAX = 3.4028234663852886e38
+
+
+def clamped_scale_x16(scale):
+    scale_x16 = scale * fx.Float32(16.0)
+    below_max = arith.minimumf(
+        arith.unwrap(scale_x16), arith.unwrap(fx.Float32(F32_MAX))
+    )
+    return type(scale_x16)(
+        arith.maximumf(below_max, arith.unwrap(fx.Float32(-F32_MAX)))
+    )
+
 # The loaded bits of a scale and a zero, as i32: a bf16 in the low 16 bits, or an
 # f32 whole. The K loop carries these to the next window and converts them there,
 # so the loads issued for a window are not waited for in the step that issues them.
@@ -192,7 +208,7 @@ def make_group_param_loader(
                     GroupParams(
                         scale=scale,
                         zero=bits_to_f32(raw_per_half[half].zero_bits),
-                        scale_x16=scale * fx.Float32(16.0),
+                        scale_x16=clamped_scale_x16(scale),
                     )
                 )
             if not half_window and converted_halves == 1:

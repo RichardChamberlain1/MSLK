@@ -295,16 +295,37 @@ def compile_bf16i4_gemm(
         )
         if _grp.is_valid:
             group_idx = fx.Index(_grp.group_id)
-            bx_m = fx.Index(_grp.row_start)
-            row_limit_i32 = _grp.row_limit
+            tile_first_row = fx.Index(_grp.row_start)
+            row_limit = fx.Index(_grp.row_limit)
 
-            k_bytes_in = k_in * fx.Index(elem_bytes)
-            a_rsrc = buffer_ops.create_buffer_resource(
-                arg_a, max_size=False, num_records_bytes=m_in * k_bytes_in
+            # A and D get a window per tile: from the tile's first row, over the
+            # rows it owns, which end at its group's (or slab's) row limit. A
+            # masked lane's offset 0x7FFFFFFF is then always past the window
+            # (the host keeps a tile below it), and rows past the limit fall
+            # outside it, so the tile never touches the next group's rows.
+            rows_left = row_limit - tile_first_row
+            rows_owned = fx.Index(
+                arith.select(
+                    rows_left < fx.Index(tile_m), rows_left, fx.Index(tile_m)
+                )
             )
-            d_rsrc = buffer_ops.create_buffer_resource(
-                arg_d, max_size=False, num_records_bytes=m_in * n_in * fx.Index(2)
-            )
+            rows_owned_i32 = arith.index_cast(T.i32, rows_owned)
+            a_row_bytes = k_in * fx.Index(elem_bytes)
+            d_row_bytes = n_in * fx.Index(2)
+
+            def tile_resource(arg, row_bytes):
+                return buffer_ops.create_buffer_resource(
+                    arg,
+                    max_size=False,
+                    num_records_bytes=rows_owned * row_bytes,
+                    base_byte_offset=tile_first_row * row_bytes,
+                )
+
+            a_rsrc = tile_resource(arg_a, a_row_bytes)
+            # Whole rows: the epilogue adds the absolute column (by_n + ...).
+            d_rsrc = tile_resource(arg_d, d_row_bytes)
+            # Rows inside the A and D windows count from the window's start.
+            window_first_row = fx.Index(0)
 
             # B, scale and zero are based at this block's group, so the group
             # term is a 64-bit base offset and every load stays inside one group.
@@ -347,7 +368,7 @@ def compile_bf16i4_gemm(
                 a_rsrc=a_rsrc,
                 lds_a=lds_a,
                 layout_lds=layout_lds,
-                bx_m=bx_m,
+                bx_m=window_first_row,
                 tx=tx,
                 tile_m=tile_m,
                 tile_k=tile_k,
@@ -375,7 +396,7 @@ def compile_bf16i4_gemm(
                 scale_k=0,
                 c_scale_k=None,
                 n_block_for_scale=None,
-                bx_m=bx_m,
+                bx_m=tile_first_row,
                 lane_mod_16=lane_mod_16,
                 lane_div_16=lane_div_16,
                 m_in=m_in,
@@ -517,7 +538,7 @@ def compile_bf16i4_gemm(
 
             def precompute_row(*, row_local, row):
                 row_i32 = arith.index_cast(T.i32, row)
-                row_valid = arith.cmpi(arith.CmpIPredicate.ult, row_i32, row_limit_i32)
+                row_valid = arith.cmpi(arith.CmpIPredicate.ult, row_i32, rows_owned_i32)
                 return (None, row_valid)
 
             mfma_epilog(
@@ -537,7 +558,7 @@ def compile_bf16i4_gemm(
                 tx=tx,
                 lane_div_16=lane_div_16,
                 lane_mod_16=lane_mod_16,
-                bx_m=bx_m,
+                bx_m=window_first_row,
                 by_n=by_n,
                 n_tile_base=n_tile_base,
                 lds_out=lds_out,
