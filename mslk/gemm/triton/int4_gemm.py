@@ -745,7 +745,11 @@ if torch.version.hip is not None and hasattr(torch.ops, "mslk"):
         ) -> torch.Tensor:
             return matmul_bf16i4_rowwise_batched(X, W, w_scale, w_zp)
 
-    # preshuffle_i4: CUTLASS SM90 pre-processing; identity on ROCm.
+    # preshuffle_i4 on ROCm. The BF16 x INT4 path (bf16 scale) reorders the
+    # weight into the layout of the FlyDSL bf16i4_gemm kernel, which serves the
+    # _shuffled ops, wherever that kernel can run the shape, and leaves it plain
+    # for Triton otherwise. The FP8 x INT4 path (fp8 scale) has no ROCm layout
+    # and is the identity. The scale dtype tells the paths apart, as on CUDA.
     if hasattr(torch.ops.mslk, "preshuffle_i4"):
 
         @torch.library.impl("mslk::preshuffle_i4", "CUDA")
@@ -753,4 +757,11 @@ if torch.version.hip is not None and hasattr(torch.ops, "mslk"):
             WQ: torch.Tensor,
             w_scale: torch.Tensor,
         ) -> tuple:
-            return WQ, w_scale
+            from mslk.quantize.shuffle import (
+                preshuffle_i4_reorders,
+                preshuffle_int4_mfma,
+            )
+
+            if not preshuffle_i4_reorders(WQ, w_scale):
+                return WQ, w_scale
+            return preshuffle_int4_mfma(WQ), w_scale

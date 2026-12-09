@@ -122,7 +122,10 @@ def quantize_int4_preshuffle(
         dtype (torch.dtype): Type of corresponding activations. Must be fp8 or bf16.
         use_zp (bool): If true, uses zero points during weight quantization. Only relevant for bf16 currently.
     Returns:
-        wq (Tensor): [N, K // 2] Quantized int4 weight tensor packed into int8 elements.
+        wq (Tensor): [N, K // 2] Quantized int4 weight tensor packed into int8 elements, as
+        torch.ops.mslk.preshuffle_i4 leaves it. On ROCm with dtype="bf16" that is
+        [ceil(N / 16), 8 * K], the layout of the FlyDSL bf16i4_gemm kernel, wherever
+        that kernel can run the shape (int4_mfma_weight_error), and [N, K // 2] otherwise.
         scales (Tuple[Tensor]): Scale tensors for the specified activation type. When FP8 is used,
         scales is a tuple of row_scale ([N]) and group_scale ([K / group_size, 8, N]). When BF16 is
         used, scales is a tuple of group_scale([K / group_size, N]) and group_zero ([K / group_size, N])
@@ -320,6 +323,12 @@ def int4_mfma_layout(n: int, k: int) -> Int4MfmaLayout:
     )
 
 
+def int4_mfma_reordered_shape(n: int, k: int) -> Tuple[int, int]:
+    """Shape of the reordered weight of an [N, K/2] one: [ceil(N/16), 8K]."""
+    layout = int4_mfma_layout(n, k)
+    return layout.n_padded // INT4_MFMA_ROWS_PER_BLOCK, layout.row_block_bytes
+
+
 def int4_mfma_shape_error(
     n: int, k: int, group_size: int, scale_dtype: torch.dtype
 ) -> Optional[str]:
@@ -380,6 +389,18 @@ def int4_mfma_weight_error(WQ: torch.Tensor, w_scale: torch.Tensor) -> Optional[
     if w_scale.shape[-1] != n or num_scale_groups == 0 or k % num_scale_groups:
         return f"the scale {list(w_scale.shape)} is not [..., K/g, N] for N = {n}, K = {k}"
     return int4_mfma_shape_error(n, k, k // num_scale_groups, w_scale.dtype)
+
+
+def preshuffle_i4_reorders(WQ: torch.Tensor, w_scale: torch.Tensor) -> bool:
+    """Whether ROCm ``preshuffle_i4`` reorders the plain weight ``WQ``.
+
+    It does for a bf16 scale (BF16 activations) when bf16i4_gemm can run the
+    weight. An f32 scale stays plain even where the kernel could run it, since
+    non-bf16 scales also come from the FP8 path, which keeps its own layout.
+    The ops use the same rule, so a plain weight is rejected exactly when the
+    producer would have reordered it.
+    """
+    return w_scale.dtype == torch.bfloat16 and int4_mfma_weight_error(WQ, w_scale) is None
 
 
 def preshuffle_int4_mfma(WQ: torch.Tensor) -> torch.Tensor:
