@@ -19,10 +19,6 @@ from mslk.flydsl.common import is_flydsl_available
 from mslk.gemm.triton.fp8_gemm import matmul_fp8_block, matmul_fp8_row, to_mxfp8
 
 if is_flydsl_available():
-    from mslk.gemm.flydsl.bf16i4bf16_dispatch import (
-        bf16i4bf16_shuffled_flydsl,
-        call_error as bf16i4bf16_flydsl_call_error,
-    )
     from mslk.gemm.flydsl.preshuffle_gemm import (
         flydsl_preshuffle,
         flydsl_preshuffle_batched_gemm,
@@ -30,11 +26,9 @@ if is_flydsl_available():
     )
 from mslk.gemm.triton.grouped_gemm import grouped_gemm, grouped_gemm_fp8_rowwise
 from mslk.quantize.shuffle import (
-    int4_mfma_weight_error,
     int4_row_quantize_zp,
     pack_int4,
     preshuffle_b_mfma,
-    preshuffle_int4_mfma,
     quantize_int4_preshuffle,
 )
 from mslk.quantize.triton.fp4_quantize import (
@@ -2200,27 +2194,23 @@ class TritonBF16Int4Shuffled(TritonBF16Int4Rowwise):
     pass
 
 
-@register_gemm_op
-class BF16Int4RowwiseFlyDSL(CutlassBF16Int4Rowwise):
-    """ROCm FlyDSL BF16xINT4 rowwise GEMM, called directly rather than through
-    torch.ops.mslk.bf16i4bf16_rowwise so that a shape the kernel does not
-    support cannot be timed as Triton under this name."""
+def _require_flydsl_layout(x: torch.Tensor, wq: torch.Tensor) -> None:
+    """Raise unless quantize_int4_preshuffle reordered ``wq`` for FlyDSL.
 
-    def quantize(self, x, w):
-        x, wq, w_scale, w_zp = super().quantize(x, w)
-        # Checked once here rather than in compute: compute always receives the
-        # tensors returned below, and keeping it free of host-side checks keeps
-        # them out of the timed calls when CUDA graphs are off.
-        error = int4_mfma_weight_error(wq, w_scale) or bf16i4bf16_flydsl_call_error(
-            x, w_scale, w_zp
+    On ROCm it leaves a weight plain where the FlyDSL kernel cannot run the
+    shape, and the op would then time Triton under a FlyDSL class's name.
+    """
+    k = x.shape[-1]
+    if wq.shape[-1] != 8 * k:
+        raise ValueError(
+            f"the FlyDSL BF16xINT4 kernel cannot run weight {list(wq.shape)} "
+            f"(K = {k}): quantize_int4_preshuffle left it plain"
         )
-        if error is not None:
-            raise ValueError(f"FlyDSL BF16xINT4 cannot run this shape: {error}")
-        # Reorder the weight now, outside the timed region.
-        return x, preshuffle_int4_mfma(wq), w_scale, w_zp
 
-    def compute(self, x, wq, w_scale, w_zp):
-        return bf16i4bf16_shuffled_flydsl(x, wq, w_scale, w_zp)
+
+class _BF16Int4FlyDSLMixin:
+    """ROCm FlyDSL serving of a _shuffled op: same preprocess and compute as the
+    CUTLASS class, since quantize_int4_preshuffle reorders on ROCm."""
 
     @property
     def supported_accelerators(self) -> set[Accelerator]:
@@ -2232,12 +2222,43 @@ class BF16Int4RowwiseFlyDSL(CutlassBF16Int4Rowwise):
             return False
         return is_flydsl_available()
 
+    @property
+    def input_bytes_per_element(self) -> float:
+        return 2.0
+
 
 @register_gemm_op
-class BF16Int4ShuffledFlyDSL(BF16Int4RowwiseFlyDSL):
-    """ROCm FlyDSL BF16xINT4 shuffled GEMM (the rowwise path on AMD)."""
+class BF16Int4ShuffledFlyDSL(_BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwisePreshuffle):
+    """torch.ops.mslk.bf16i4bf16_shuffled on ROCm, served by FlyDSL."""
 
-    pass
+    def preprocess(self, x, w):
+        x, wq, group_scale, group_zero = super().preprocess(x, w)
+        _require_flydsl_layout(x, wq)
+        return x, wq, group_scale, group_zero
+
+
+@register_gemm_op
+class BF16Int4ShuffledBatchedFlyDSL(
+    _BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwiseBatchedPreshuffle
+):
+    """torch.ops.mslk.bf16i4bf16_shuffled_batched on ROCm, served by FlyDSL."""
+
+    def preprocess(self, x, w):
+        x, wq, group_scale, group_zero = super().preprocess(x, w)
+        _require_flydsl_layout(x, wq)
+        return x, wq, group_scale, group_zero
+
+
+@register_gemm_op
+class BF16Int4ShuffledGroupedFlyDSL(
+    _BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwiseGroupedPreshuffle
+):
+    """torch.ops.mslk.bf16i4bf16_shuffled_grouped on ROCm, served by FlyDSL."""
+
+    def preprocess(self, x, w):
+        x, wq, group_scale, group_zero, m_sizes = super().preprocess(x, w)
+        _require_flydsl_layout(x, wq)
+        return x, wq, group_scale, group_zero, m_sizes
 
 
 @register_gemm_op
