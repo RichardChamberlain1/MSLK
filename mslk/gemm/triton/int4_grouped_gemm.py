@@ -12,7 +12,8 @@ BF16 x INT4 grouped GEMM for ROCm/AMD GPUs.
 Delegates to the fused grouped kernel in int4_grouped_gemm_fused.py, which
 handles all G groups in a single launch with no device-to-host sync
 (CUDA-graph safe).  On ROCm, bf16i4bf16_shuffled_grouped routes through
-this path only for a plain weight whose shape the FlyDSL kernel cannot run.
+this path only for a plain weight that preshuffle_i4 would not reorder: a
+shape the FlyDSL kernel cannot run, or a scale other than bf16.
 
 Weight layout:
   WQ          : [G, N, K//2]        int8
