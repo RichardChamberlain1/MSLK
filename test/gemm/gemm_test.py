@@ -2002,11 +2002,11 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             next_pow2,
             SCALE_DTYPES,
         )
-        from mslk.quantize.shuffle import int4_mfma_weight_error, preshuffle_int4_mfma
         from mslk.gemm.triton.int4_gemm import (
             matmul_bf16i4_rowwise,
             matmul_bf16i4_rowwise_batched,
         )
+        from mslk.quantize.shuffle import int4_mfma_weight_error, preshuffle_int4_mfma
 
         cls.arch = _device_arch(torch.device(cls.device))
         cls.weight_error = staticmethod(int4_mfma_weight_error)

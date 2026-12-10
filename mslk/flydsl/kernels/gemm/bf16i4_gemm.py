@@ -305,9 +305,7 @@ def compile_bf16i4_gemm(
             # outside it, so the tile never touches the next group's rows.
             rows_left = row_limit - tile_first_row
             rows_owned = fx.Index(
-                arith.select(
-                    rows_left < fx.Index(tile_m), rows_left, fx.Index(tile_m)
-                )
+                arith.select(rows_left < fx.Index(tile_m), rows_left, fx.Index(tile_m))
             )
             rows_owned_i32 = arith.index_cast(T.i32, rows_owned)
             a_row_bytes = k_in * fx.Index(elem_bytes)

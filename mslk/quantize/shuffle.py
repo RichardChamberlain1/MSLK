@@ -387,7 +387,9 @@ def int4_mfma_weight_error(WQ: torch.Tensor, w_scale: torch.Tensor) -> Optional[
         )
     num_scale_groups = w_scale.shape[-2]
     if w_scale.shape[-1] != n or num_scale_groups == 0 or k % num_scale_groups:
-        return f"the scale {list(w_scale.shape)} is not [..., K/g, N] for N = {n}, K = {k}"
+        return (
+            f"the scale {list(w_scale.shape)} is not [..., K/g, N] for N = {n}, K = {k}"
+        )
     return int4_mfma_shape_error(n, k, k // num_scale_groups, w_scale.dtype)
 
 
@@ -400,7 +402,9 @@ def preshuffle_i4_reorders(WQ: torch.Tensor, w_scale: torch.Tensor) -> bool:
     The ops use the same rule, so a plain weight is rejected exactly when the
     producer would have reordered it.
     """
-    return w_scale.dtype == torch.bfloat16 and int4_mfma_weight_error(WQ, w_scale) is None
+    return (
+        w_scale.dtype == torch.bfloat16 and int4_mfma_weight_error(WQ, w_scale) is None
+    )
 
 
 def preshuffle_int4_mfma(WQ: torch.Tensor) -> torch.Tensor:

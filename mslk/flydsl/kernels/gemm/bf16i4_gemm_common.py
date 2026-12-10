@@ -60,6 +60,7 @@ def clamped_scale_x16(scale):
         arith.maximumf(below_max, arith.unwrap(fx.Float32(-F32_MAX)))
     )
 
+
 # The loaded bits of a scale and a zero, as i32: a bf16 in the low 16 bits, or an
 # f32 whole. The K loop carries these to the next window and converts them there,
 # so the loads issued for a window are not waited for in the step that issues them.

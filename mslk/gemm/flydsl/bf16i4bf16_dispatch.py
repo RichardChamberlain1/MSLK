@@ -34,10 +34,7 @@ from typing import Optional
 import torch
 from mslk.flydsl.autotune import next_pow2, prune_by_divisibility, tunable
 from mslk.flydsl.jit import run_compiled
-from mslk.quantize.shuffle import (
-    INT4_MFMA_LARGEST_TILE_M,
-    int4_mfma_layout,
-)
+from mslk.quantize.shuffle import INT4_MFMA_LARGEST_TILE_M, int4_mfma_layout
 
 SUPPORTED_ARCHS = ("gfx942", "gfx950")
 

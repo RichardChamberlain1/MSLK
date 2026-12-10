@@ -90,7 +90,8 @@ class BF16Int4LayoutTest(unittest.TestCase):
             )
 
         lane_bytes = [
-            b & 0xFF for b in preshuffle_int4_mfma(W).reshape(-1)[16 * 37 : 16 * 37 + 4].tolist()
+            b & 0xFF
+            for b in preshuffle_int4_mfma(W).reshape(-1)[16 * 37 : 16 * 37 + 4].tolist()
         ]
 
         self.assertEqual([b & 0xF for b in lane_bytes], [1, 2, 3, 4])
