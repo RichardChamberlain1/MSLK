@@ -12,7 +12,7 @@ import unittest
 from math import prod, sqrt
 from typing import Optional, Union
 
-import mslk.gemm  # noqa: F401
+import mslk.gemm
 import mslk.quantize  # noqa: F401
 import torch
 import triton  # noqa: F401
@@ -2387,6 +2387,84 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             x, wq, w_scale.reshape(-1, N), w_zp.reshape(-1, N)
         )
         torch.testing.assert_close(y, y_triton, atol=0.0, rtol=0.0)
+
+    def test_batched_plain_weight_the_kernel_can_run_raises(self) -> None:
+        B, M, N, K = 2, 16, 512, 1024
+        wq, w_scale, w_zp = self._make_stack(B, N, K, 128)
+        x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device)
+        with self.assertRaisesRegex(ValueError, "preshuffle_i4"):
+            torch.ops.mslk.bf16i4bf16_shuffled_batched(x, wq, w_scale, w_zp)
+
+    def test_grouped_plain_weight_the_kernel_cannot_run_goes_to_triton(self) -> None:
+        # N not a multiple of 8 is outside the FlyDSL kernel, so the plain
+        # weight goes to the Triton grouped kernel, M_sizes passed as given.
+        G, N, K = 3, 100, 512
+        wq, w_scale, w_zp = self._make_stack(G, N, K, 128)
+        M_sizes = torch.tensor([16, 0, 24], dtype=torch.int64, device=self.device)
+        x = torch.randn(40, K, dtype=torch.bfloat16, device=self.device)
+        y = torch.ops.mslk.bf16i4bf16_shuffled_grouped(x, wq, w_scale, w_zp, M_sizes)
+        from mslk.gemm.triton.int4_grouped_gemm import matmul_bf16i4_rowwise_grouped
+
+        y_triton = matmul_bf16i4_rowwise_grouped(x, wq, w_scale, w_zp, M_sizes)
+        torch.testing.assert_close(y, y_triton, atol=0.0, rtol=0.0)
+
+    def test_grouped_plain_weight_the_kernel_can_run_raises(self) -> None:
+        wq, w_scale, w_zp = self._make_stack(2, 512, 256, 128)
+        x = torch.randn(10, 256, dtype=torch.bfloat16, device=self.device)
+        M_sizes = torch.tensor([4, 6], dtype=torch.int64, device=self.device)
+        with self.assertRaisesRegex(ValueError, "preshuffle_i4"):
+            torch.ops.mslk.bf16i4bf16_shuffled_grouped(x, wq, w_scale, w_zp, M_sizes)
+
+    def test_reordered_weight_of_wrong_dtype_raises(self) -> None:
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (16, 1024), 512, 128, torch.bfloat16
+        )
+        wq_reordered = self.reorder_weight(wq).view(torch.uint8)
+        with self.assertRaisesRegex(ValueError, "must be int8"):
+            torch.ops.mslk.bf16i4bf16_shuffled(x, wq_reordered, w_scale, w_zp)
+
+    def test_scale_that_does_not_split_k_raises(self) -> None:
+        # K = 4224 = 66 * 64. A 65-row scale gives 4224 // 65 = 64, a group
+        # size the kernel accepts, so only the divisibility check stops the
+        # kernel from reading a 66th scale row.
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (16, 4224), 512, 64, torch.bfloat16
+        )
+        wq_reordered = self.reorder_weight(wq)
+        with self.assertRaisesRegex(ValueError, "equal groups"):
+            torch.ops.mslk.bf16i4bf16_shuffled(x, wq_reordered, w_scale[:65], w_zp[:65])
+
+    def test_grouped_m_sizes_of_wrong_length_raises(self) -> None:
+        wq, w_scale, w_zp = self._make_stack(3, 512, 256, 128)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq, w_scale)
+        x = torch.randn(10, 256, dtype=torch.bfloat16, device=self.device)
+        M_sizes = torch.tensor([4, 6], dtype=torch.int64, device=self.device)
+        with self.assertRaisesRegex(ValueError, r"int64 \[3\]"):
+            torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+                x, wq_reordered, w_scale, w_zp, M_sizes
+            )
+
+    def test_without_flydsl_the_shuffled_ops_raise(self) -> None:
+        # A FlyDSL older than the minimum counts as absent. Then every
+        # _shuffled call raises, a plain weight Triton could serve included.
+        from unittest import mock
+
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (16, 512), 100, 128, torch.bfloat16
+        )
+        flydsl_module_lookup = mslk.gemm._flydsl_gemm_module
+        flydsl_module_lookup.cache_clear()
+        try:
+            with (
+                mock.patch(
+                    "mslk.flydsl.common.is_flydsl_version_at_least",
+                    return_value=False,
+                ),
+                self.assertRaisesRegex(RuntimeError, "requires the FlyDSL"),
+            ):
+                torch.ops.mslk.bf16i4bf16_shuffled(x, wq, w_scale, w_zp)
+        finally:
+            flydsl_module_lookup.cache_clear()
 
     @parameterized.expand(
         [

@@ -215,8 +215,18 @@ if torch.version.hip is not None:
         reordered_shape = (*stack_dims, *int4_mfma_reordered_shape(n, k))
         plain_shape = (*stack_dims, n, k // 2)
         if tuple(WQ.shape) == reordered_shape:
+            if WQ.dtype != torch.int8:
+                raise ValueError(
+                    f"mslk::{op_name}: the preshuffled weight must be int8, "
+                    f"got {WQ.dtype}"
+                )
             num_scale_groups = w_scale.shape[-2]
-            group_size = k // num_scale_groups if num_scale_groups else 0
+            if num_scale_groups == 0 or k % num_scale_groups:
+                raise ValueError(
+                    f"mslk::{op_name}: the scale {list(w_scale.shape)} does not "
+                    f"split K = {k} into equal groups"
+                )
+            group_size = k // num_scale_groups
             error = int4_mfma_shape_error(n, k, group_size, w_scale.dtype)
             if error is not None:
                 raise ValueError(f"mslk::{op_name}: {error}")
@@ -299,11 +309,18 @@ if torch.version.hip is not None:
         )
         if mod is not None:
             # Read on the device only, so the call stays capturable: no
-            # conversion, which a CPU tensor would need a host copy for.
-            if M_sizes.dtype != torch.int64 or M_sizes.device != X.device:
+            # conversion, which a CPU tensor would need a host copy for. The
+            # kernel reads one entry per group, so a shorter M_sizes would be
+            # read past its end.
+            if (
+                M_sizes.dtype != torch.int64
+                or M_sizes.device != X.device
+                or tuple(M_sizes.shape) != (num_groups,)
+            ):
                 raise ValueError(
-                    "mslk::bf16i4bf16_shuffled_grouped needs M_sizes as int64 on "
-                    f"{X.device}, got {M_sizes.dtype} on {M_sizes.device}"
+                    "mslk::bf16i4bf16_shuffled_grouped needs M_sizes as int64 "
+                    f"[{num_groups}] on {X.device}, got {M_sizes.dtype} "
+                    f"{list(M_sizes.shape)} on {M_sizes.device}"
                 )
             return mod.bf16i4bf16_shuffled_grouped_flydsl(
                 X, WQ, w_scale_group, w_zero_group, M_sizes
