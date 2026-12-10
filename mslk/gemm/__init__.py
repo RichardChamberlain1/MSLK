@@ -103,7 +103,8 @@ if torch.version.hip is not None:
     # inside mlirRegisterAllDialects. No `except` can catch that.
     #
     # Targets that want the FlyDSL kernels depend on flydsl_ops themselves; the
-    # lazy imports below then resolve, and Triton serves everyone else.
+    # lazy imports below then resolve. Without it, the plain-weight ops run on
+    # Triton and the three _shuffled ops raise RuntimeError.
     def _min_flydsl() -> str:
         """The oldest FlyDSL the kernels run on, for error messages."""
         from mslk.flydsl.common import MIN_FLYDSL_VERSION

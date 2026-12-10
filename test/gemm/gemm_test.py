@@ -1943,9 +1943,8 @@ class BF16Int4TritonROCmTests(unittest.TestCase):
     ) -> None:
         """
         Verifies that torch.ops.mslk.bf16i4bf16_rowwise is registered on ROCm
-        and returns the GEMM. It is served by FlyDSL where that backend is
-        installed and supports the call, and by Triton otherwise, so it is
-        checked against the reference rather than against either kernel.
+        and returns the GEMM, checked against the reference.
+        test_rowwise_stays_on_triton pins which kernel serves it.
         """
         if not hasattr(torch.ops, "mslk") or not hasattr(
             torch.ops.mslk, "bf16i4bf16_rowwise"
