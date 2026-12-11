@@ -2194,6 +2194,73 @@ class TritonBF16Int4Shuffled(TritonBF16Int4Rowwise):
     pass
 
 
+def _require_flydsl_layout(x: torch.Tensor, wq: torch.Tensor) -> None:
+    """Raise unless quantize_int4_preshuffle reordered ``wq`` for FlyDSL.
+
+    On ROCm it leaves a weight plain where the FlyDSL kernel cannot run the
+    shape, and the op would then time Triton under a FlyDSL class's name.
+    """
+    k = x.shape[-1]
+    if wq.shape[-1] != 8 * k:
+        raise ValueError(
+            f"the FlyDSL BF16xINT4 kernel cannot run weight {list(wq.shape)} "
+            f"(K = {k}): quantize_int4_preshuffle left it plain"
+        )
+
+
+class _BF16Int4FlyDSLMixin:
+    """ROCm FlyDSL serving of a _shuffled op: same preprocess and compute as the
+    CUTLASS class, since quantize_int4_preshuffle reorders on ROCm."""
+
+    @property
+    def supported_accelerators(self) -> set[Accelerator]:
+        return {Accelerator.AMD_GFX942, Accelerator.AMD_GFX950}
+
+    @property
+    def supported(self) -> bool:
+        if not super().supported:
+            return False
+        return is_flydsl_available()
+
+    @property
+    def input_bytes_per_element(self) -> float:
+        return 2.0
+
+
+@register_gemm_op
+class BF16Int4ShuffledFlyDSL(_BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwisePreshuffle):
+    """torch.ops.mslk.bf16i4bf16_shuffled on ROCm, served by FlyDSL."""
+
+    def preprocess(self, x, w):
+        x, wq, group_scale, group_zero = super().preprocess(x, w)
+        _require_flydsl_layout(x, wq)
+        return x, wq, group_scale, group_zero
+
+
+@register_gemm_op
+class BF16Int4ShuffledBatchedFlyDSL(
+    _BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwiseBatchedPreshuffle
+):
+    """torch.ops.mslk.bf16i4bf16_shuffled_batched on ROCm, served by FlyDSL."""
+
+    def preprocess(self, x, w):
+        x, wq, group_scale, group_zero = super().preprocess(x, w)
+        _require_flydsl_layout(x, wq)
+        return x, wq, group_scale, group_zero
+
+
+@register_gemm_op
+class BF16Int4ShuffledGroupedFlyDSL(
+    _BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwiseGroupedPreshuffle
+):
+    """torch.ops.mslk.bf16i4bf16_shuffled_grouped on ROCm, served by FlyDSL."""
+
+    def preprocess(self, x, w):
+        x, wq, group_scale, group_zero, m_sizes = super().preprocess(x, w)
+        _require_flydsl_layout(x, wq)
+        return x, wq, group_scale, group_zero, m_sizes
+
+
 @register_gemm_op
 class TritonBF16Int4GroupedShuffled(GemmOpBase):
     """ROCm Triton BF16xINT4 grouped shuffled GEMM."""

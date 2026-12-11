@@ -115,7 +115,9 @@ if torch.version.hip is not None:
     # inside mlirRegisterAllDialects. No `except` can catch that.
     #
     # Targets that want the FlyDSL kernels depend on flydsl_ops themselves; the
-    # lazy imports below then resolve, and Triton serves everyone else.
+    # lazy imports below then resolve. Without them, the ops that have a Triton
+    # fallback run on Triton, while the three BF16 x INT4 _shuffled ops raise
+    # RuntimeError, as they do on a GPU other than gfx942/gfx950.
     def _min_flydsl() -> str:
         """The oldest FlyDSL the kernels run on, for error messages."""
         from mslk.flydsl.common import MIN_FLYDSL_VERSION
@@ -223,6 +225,191 @@ if torch.version.hip is not None:
 
         except RuntimeError:
             pass  # already registered (e.g. module imported more than once)
+
+    def _bf16i4_flydsl_dispatch(op_name: str, X: torch.Tensor) -> ModuleType:
+        """The FlyDSL BF16 x INT4 dispatcher, or RuntimeError when this process
+        has not opted into it or the GPU is not one it supports."""
+        mod = _flydsl_gemm_module("bf16i4bf16_dispatch")
+        if mod is None:
+            raise RuntimeError(
+                f"mslk::{op_name} requires the FlyDSL backend, version "
+                f"{_min_flydsl()} or newer. Add //mslk/mslk/gemm:flydsl_ops to "
+                "your target's deps."
+            )
+        arch = mod._device_arch(X.device)
+        if arch not in mod.SUPPORTED_ARCHS:
+            raise RuntimeError(
+                f"mslk::{op_name} on ROCm runs on {', '.join(mod.SUPPORTED_ARCHS)}, "
+                f"not {arch}."
+            )
+        return mod
+
+    def _bf16i4_shuffled_flydsl_or_none(
+        op_name: str,
+        X: torch.Tensor,
+        WQ: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_zero: torch.Tensor,
+        stack_dims: tuple[int, ...],
+    ) -> ModuleType | None:
+        """The dispatcher when ``WQ`` is reordered, None when it is plain at a
+        shape the FlyDSL kernel cannot run (Triton serves it); raises otherwise.
+
+        K comes from X and N from the scale, so the weight's shape alone says
+        which layout it holds: [*stack_dims, ceil(N/16), 8K] or [*stack_dims,
+        N, K/2]. A plain weight preshuffle_i4 would have reordered means the
+        caller skipped it, so it raises rather than running Triton.
+        """
+        from mslk.quantize.shuffle import (
+            int4_mfma_reordered_shape,
+            int4_mfma_shape_error,
+            preshuffle_i4_reorders,
+        )
+
+        mod = _bf16i4_flydsl_dispatch(op_name, X)
+        error = mod.call_error(X, w_scale, w_zero)
+        if error is not None:
+            raise ValueError(f"mslk::{op_name}: {error}")
+        k = X.shape[-1]
+        n = w_scale.shape[-1]
+        if w_scale.dim() != len(stack_dims) + 2 or w_scale.shape[:-2] != stack_dims:
+            raise ValueError(
+                f"mslk::{op_name} expects the scale as "
+                f"{[*stack_dims, 'K/g', 'N']}, got {list(w_scale.shape)}"
+            )
+        reordered_shape = (*stack_dims, *int4_mfma_reordered_shape(n, k))
+        plain_shape = (*stack_dims, n, k // 2)
+        if tuple(WQ.shape) == reordered_shape:
+            if WQ.dtype != torch.int8:
+                raise ValueError(
+                    f"mslk::{op_name}: the preshuffled weight must be int8, "
+                    f"got {WQ.dtype}"
+                )
+            num_scale_groups = w_scale.shape[-2]
+            if num_scale_groups == 0 or k % num_scale_groups:
+                raise ValueError(
+                    f"mslk::{op_name}: the scale {list(w_scale.shape)} does not "
+                    f"split K = {k} into equal groups"
+                )
+            group_size = k // num_scale_groups
+            error = int4_mfma_shape_error(n, k, group_size, w_scale.dtype)
+            if error is not None:
+                raise ValueError(f"mslk::{op_name}: {error}")
+            return mod
+        if tuple(WQ.shape) == plain_shape:
+            if preshuffle_i4_reorders(WQ, w_scale):
+                raise ValueError(
+                    f"mslk::{op_name} takes its weight preshuffled, and this one "
+                    f"is plain {list(plain_shape)}: pass it through "
+                    "torch.ops.mslk.preshuffle_i4 (quantize_int4_preshuffle does) "
+                    f"to get {list(reordered_shape)}."
+                )
+            return None
+        raise ValueError(
+            f"mslk::{op_name}: the weight {list(WQ.shape)} is neither preshuffled "
+            f"{list(reordered_shape)} nor plain {list(plain_shape)} for "
+            f"K = {k} (from X) and N = {n} (from the scale)."
+        )
+
+    def _bf16i4bf16_shuffled_rocm(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        w_scale_group: torch.Tensor,
+        w_zero_group: torch.Tensor,
+    ) -> torch.Tensor:
+        mod = _bf16i4_shuffled_flydsl_or_none(
+            "bf16i4bf16_shuffled", X, W, w_scale_group, w_zero_group, ()
+        )
+        if mod is not None:
+            return mod.bf16i4bf16_shuffled_flydsl(X, W, w_scale_group, w_zero_group)
+        from .triton.int4_gemm import matmul_bf16i4_rowwise
+
+        return matmul_bf16i4_rowwise(X, W, w_scale_group, w_zero_group)
+
+    def _bf16i4bf16_shuffled_batched_rocm(
+        X: torch.Tensor,
+        WQ: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_zp: torch.Tensor,
+    ) -> torch.Tensor:
+        if X.dim() != 3:
+            raise ValueError(
+                "mslk::bf16i4bf16_shuffled_batched expects X as [B, M, K], "
+                f"got {list(X.shape)}"
+            )
+        batch = X.shape[0]
+        mod = _bf16i4_shuffled_flydsl_or_none(
+            "bf16i4bf16_shuffled_batched", X, WQ, w_scale, w_zp, (batch,)
+        )
+        if mod is not None:
+            return mod.bf16i4bf16_shuffled_batched_flydsl(X, WQ, w_scale, w_zp)
+        from .triton.int4_gemm import matmul_bf16i4_rowwise_batched
+
+        # The Triton wrapper takes the scale flat, [B * K/g, N].
+        n = w_scale.shape[-1]
+        return matmul_bf16i4_rowwise_batched(
+            X, WQ, w_scale.reshape(-1, n), w_zp.reshape(-1, n)
+        )
+
+    def _bf16i4bf16_shuffled_grouped_rocm(
+        X: torch.Tensor,
+        WQ: torch.Tensor,
+        w_scale_group: torch.Tensor,
+        w_zero_group: torch.Tensor,
+        M_sizes: torch.Tensor,
+    ) -> torch.Tensor:
+        if X.dim() != 2 or WQ.dim() != 3:
+            raise ValueError(
+                "mslk::bf16i4bf16_shuffled_grouped expects X [M_total, K] and a "
+                f"weight stack [G, ...], got X {list(X.shape)}, WQ {list(WQ.shape)}"
+            )
+        num_groups = WQ.shape[0]
+        mod = _bf16i4_shuffled_flydsl_or_none(
+            "bf16i4bf16_shuffled_grouped",
+            X,
+            WQ,
+            w_scale_group,
+            w_zero_group,
+            (num_groups,),
+        )
+        if mod is not None:
+            # Read on the device only, so the call stays capturable: no
+            # conversion, which a CPU tensor would need a host copy for. The
+            # kernel reads one entry per group, so a shorter M_sizes would be
+            # read past its end.
+            if (
+                M_sizes.dtype != torch.int64
+                or M_sizes.device != X.device
+                or tuple(M_sizes.shape) != (num_groups,)
+            ):
+                raise ValueError(
+                    "mslk::bf16i4bf16_shuffled_grouped needs M_sizes as int64 "
+                    f"[{num_groups}] on {X.device}, got {M_sizes.dtype} "
+                    f"{list(M_sizes.shape)} on {M_sizes.device}"
+                )
+            return mod.bf16i4bf16_shuffled_grouped_flydsl(
+                X, WQ, w_scale_group, w_zero_group, M_sizes
+            )
+        from .triton.int4_grouped_gemm import matmul_bf16i4_rowwise_grouped
+
+        return matmul_bf16i4_rowwise_grouped(
+            X, WQ, w_scale_group, w_zero_group, M_sizes
+        )
+
+    # The _shuffled ops take the FlyDSL kernel's reordered weights, which
+    # preshuffle_i4 produces on ROCm; Triton serves the plain weights it leaves
+    # at shapes the kernel cannot run. bf16i4bf16_rowwise stays on Triton
+    # (mslk/gemm/triton/int4_gemm.py).
+    for _bf16i4_op, _bf16i4_impl in (
+        ("bf16i4bf16_shuffled", _bf16i4bf16_shuffled_rocm),
+        ("bf16i4bf16_shuffled_batched", _bf16i4bf16_shuffled_batched_rocm),
+        ("bf16i4bf16_shuffled_grouped", _bf16i4bf16_shuffled_grouped_rocm),
+    ):
+        if hasattr(torch.ops, "mslk") and hasattr(torch.ops.mslk, _bf16i4_op):
+            try:
+                torch.library.impl(f"mslk::{_bf16i4_op}", "CUDA")(_bf16i4_impl)
+            except RuntimeError:
+                pass  # already registered (e.g. module imported more than once)
 
     if hasattr(torch.ops, "mslk") and hasattr(
         torch.ops.mslk, "f8f8bf16_groupwise_grouped"

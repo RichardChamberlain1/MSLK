@@ -411,15 +411,9 @@ if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled"):
         assert (x_dims == 2 or x_dims == 3) and (w_dims == 2), (
             "The dim of XQ must be 2 or 3, and dim of WQ must be 2"
         )
-        if x_dims == 2:
-            M = X.shape[0]
-            N = W.shape[0]
-            return torch.empty((M, N), dtype=torch.bfloat16, device=X.device)
-        else:
-            B = X.shape[0]
-            M = X.shape[1]
-            N = W.shape[0]
-            return torch.empty((B, M, N), dtype=torch.bfloat16, device=X.device)
+        # N from the scale: on ROCm the weight is [ceil(N/16), 8K].
+        N = w_scale_group.shape[-1]
+        return X.new_empty((*X.shape[:-1], N), dtype=torch.bfloat16)
 
 
 if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled_batched"):
@@ -433,7 +427,7 @@ if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled_batched"):
     ) -> torch.Tensor:
         B = X.shape[0]
         M = X.shape[1]
-        N = W.shape[1]
+        N = w_scale_group.shape[-1]
         return torch.empty((B, M, N), dtype=torch.bfloat16, device=X.device)
 
 
@@ -448,7 +442,7 @@ if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled_grouped"):
         M_sizes: torch.Tensor,
     ) -> torch.Tensor:
         M_total = X.shape[0]
-        N = WQ.shape[1]
+        N = w_scale_group.shape[-1]
         return torch.empty((M_total, N), dtype=torch.bfloat16, device=X.device)
 
 
@@ -481,6 +475,19 @@ if hasattr(torch.ops.mslk, "i8i8bf16_dynamic"):
         return torch.empty((M, N), dtype=torch.bfloat16, device=XQ.device)
 
 
+def _preshuffle_i4_bf16_rocm_meta(
+    WQ: torch.Tensor, w_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The ROCm op's shapes: reordered where bf16i4_gemm runs the weight, plain otherwise."""
+    from mslk.quantize.shuffle import int4_mfma_reordered_shape, preshuffle_i4_reorders
+
+    if not preshuffle_i4_reorders(WQ, w_scale):
+        return torch.empty_like(WQ), torch.empty_like(w_scale)
+    n, k = WQ.shape[-2], 2 * WQ.shape[-1]
+    reordered_shape = (*WQ.shape[:-2], *int4_mfma_reordered_shape(n, k))
+    return WQ.new_empty(reordered_shape), torch.empty_like(w_scale)
+
+
 if hasattr(torch.ops.mslk, "preshuffle_i4"):
 
     @torch.library.register_fake("mslk::preshuffle_i4")
@@ -488,6 +495,8 @@ if hasattr(torch.ops.mslk, "preshuffle_i4"):
         WQ: torch.Tensor,
         w_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if torch.version.hip is not None and w_scale.dtype == torch.bfloat16:
+            return _preshuffle_i4_bf16_rocm_meta(WQ, w_scale)
         WS = torch.empty_like(w_scale)
         if w_scale.dtype != torch.bfloat16:
             WS = torch.empty(
