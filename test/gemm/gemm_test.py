@@ -2154,9 +2154,9 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise
 
         cls.device = torch.device("cuda")
-        cls.arch = torch.cuda.get_device_properties(cls.device).gcnArchName.split(
-            ":"
-        )[0]
+        cls.arch = torch.cuda.get_device_properties(cls.device).gcnArchName.split(":")[
+            0
+        ]
         cls.module = _bf16i4_plain_module()
         cls.matmul_triton = staticmethod(matmul_bf16i4_rowwise)
 
@@ -2307,9 +2307,7 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         M, N, K, group_size = 1, 66560, 65536, 128
         self.assertGreaterEqual(N * K // 2, 2**31)
         x = torch.randn(M, K, dtype=torch.bfloat16, device=self.device) * 0.1
-        wq = torch.randint(
-            -128, 128, (N, K // 2), dtype=torch.int8, device=self.device
-        )
+        wq = torch.randint(-128, 128, (N, K // 2), dtype=torch.int8, device=self.device)
         w_scale = torch.rand(K // group_size, N, device=self.device) * 1e-3
         w_zp = torch.randn(K // group_size, N, device=self.device) * 1e-3
         self.assertIsNone(self.module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp))
@@ -2333,9 +2331,7 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         scale_dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """x [B, M, K], wq [B, N, K / 2], and the flat [B * K / g, N] scale and zero."""
-        entries = [
-            self._operands((M, K), N, group_size, scale_dtype) for _ in range(B)
-        ]
+        entries = [self._operands((M, K), N, group_size, scale_dtype) for _ in range(B)]
         x = torch.stack([e[0] for e in entries]).contiguous()
         wq = torch.stack([e[1] for e in entries]).contiguous()
         w_scale = torch.cat([e[2] for e in entries]).contiguous()
@@ -2345,9 +2341,7 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
     def _assert_batch_entry_matches(self, y, x, wq, w_scale, w_zp, b: int) -> None:
         groups = w_scale.shape[0] // x.shape[0]
         rows = slice(b * groups, (b + 1) * groups)
-        self._assert_matches_dequantised(
-            y[b], x[b], wq[b], w_scale[rows], w_zp[rows]
-        )
+        self._assert_matches_dequantised(y[b], x[b], wq[b], w_scale[rows], w_zp[rows])
 
     @parameterized.expand(
         [

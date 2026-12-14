@@ -145,7 +145,9 @@ def make_permuted_a_tile_loaders(
         parts = []
         for i in range_constexpr(num_a_loads):
             dword_index = (
-                row_local[i] * row_stride_dwords + window_first_dword + source_col_i32[i]
+                row_local[i] * row_stride_dwords
+                + window_first_dword
+                + source_col_i32[i]
             )
             loaded = buffer_ops.buffer_load(
                 a_rsrc, dword_index, vec_width=CHUNK_DWORDS, dtype=T.i32
@@ -558,7 +560,9 @@ def compile_bf16i4_rowwise_gemm(
                 0,
                 num_windows - 1,
                 1,
-                init=list(accs) + list(x_regs) + flatten_window_state(w_raw, params_raw),
+                init=list(accs)
+                + list(x_regs)
+                + flatten_window_state(w_raw, params_raw),
             ):
                 accs_in = [Vector(v) for v in state[:num_accs]]
                 x_in = [Vector(v) for v in state[num_accs : num_accs + num_x]]
@@ -569,7 +573,9 @@ def compile_bf16i4_rowwise_gemm(
                     accs_in, x_in, w_in, params_in, window, is_last=False
                 )
                 results = yield (
-                    list(accs_out) + list(x_out) + flatten_window_state(w_out, params_out)
+                    list(accs_out)
+                    + list(x_out)
+                    + flatten_window_state(w_out, params_out)
                 )
             accs = [Vector(v) for v in results[:num_accs]]
             x_regs = [Vector(v) for v in results[num_accs : num_accs + num_x]]

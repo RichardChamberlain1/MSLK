@@ -115,9 +115,7 @@ def _launch_bf16i4_rowwise(
     FlyDSL names the tuning cache file after this function.
     """
     from mslk.flydsl.jit import run_compiled
-    from mslk.flydsl.kernels.gemm.bf16i4_rowwise_gemm import (
-        compile_bf16i4_rowwise_gemm,
-    )
+    from mslk.flydsl.kernels.gemm.bf16i4_rowwise_gemm import compile_bf16i4_rowwise_gemm
 
     launcher = compile_bf16i4_rowwise_gemm(
         n=n,
@@ -262,9 +260,7 @@ def bf16i4bf16_rowwise_error(
         return f"w_scale_group must be [K / g, {n}], got {tuple(w_scale_group.shape)}"
     if w_zero_group.shape != w_scale_group.shape:
         return f"w_zero_group must be {tuple(w_scale_group.shape)}, got {tuple(w_zero_group.shape)}"
-    return _shape_error(
-        n, k, w_scale_group.shape[0], w_scale_group.element_size()
-    )
+    return _shape_error(n, k, w_scale_group.shape[0], w_scale_group.element_size())
 
 
 def bf16i4bf16_rowwise_batched_error(
@@ -292,7 +288,9 @@ def bf16i4bf16_rowwise_batched_error(
     if batch == 0:
         return None
     if w_scale.shape[0] % batch != 0:
-        return f"w_scale's {w_scale.shape[0]} rows do not split into {batch} batch entries"
+        return (
+            f"w_scale's {w_scale.shape[0]} rows do not split into {batch} batch entries"
+        )
     return _shape_error(n, k, w_scale.shape[0] // batch, w_scale.element_size())
 
 

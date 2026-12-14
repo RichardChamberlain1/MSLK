@@ -358,7 +358,9 @@ def make_permuted_plain_group_param_loader(
     def load_group_params_raw(window):
         lane_first_k = fx.Index(window) * fx.Index(K_PER_WINDOW) + lane_half_first_k
         group = lane_first_k // fx.Index(group_size)
-        return [load_raw(group * n_in + columns[ni]) for ni in range_constexpr(num_acc_n)]
+        return [
+            load_raw(group * n_in + columns[ni]) for ni in range_constexpr(num_acc_n)
+        ]
 
     def to_group_params(raw_params):
         return [convert_raw(raw) for raw in raw_params]
