@@ -6,7 +6,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cctype>
 #include <cfloat>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -20,6 +22,37 @@
 #include <ostream>
 
 namespace mslk {
+
+/**
+ * Whether to autotune: yes by default (MSLK_AUTOTUNE_ENABLE unset, empty, or
+ * "1", "true", "yes", "on"), no with "0" (or "false", "no", "off"). Any other
+ * value is an error. mslk/utils/autotune.py reads the variable the same way,
+ * for the Triton and FlyDSL kernels.
+ */
+inline bool autotune_enabled() {
+  const char* env = std::getenv("MSLK_AUTOTUNE_ENABLE");
+  if (env == nullptr) {
+    return true;
+  }
+  std::string value(env);
+  const auto first = value.find_first_not_of(" \t\n\r");
+  if (first == std::string::npos) {
+    return true;
+  }
+  value = value.substr(first, value.find_last_not_of(" \t\n\r") - first + 1);
+  for (auto& c : value) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if (value == "1" || value == "true" || value == "yes" || value == "on") {
+    return true;
+  }
+  TORCH_CHECK(
+      value == "0" || value == "false" || value == "no" || value == "off",
+      "MSLK_AUTOTUNE_ENABLE=",
+      env,
+      ": set it to 1 to autotune or 0 not to");
+  return false;
+}
 
 /**
  * Tuning cache for kernels. This class is responsible for evaluating new
