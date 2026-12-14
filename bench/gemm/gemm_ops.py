@@ -2188,6 +2188,21 @@ class TritonBF16Int4Rowwise(CutlassBF16Int4Rowwise):
 
 
 @register_gemm_op
+class FlyDSLBF16Int4Rowwise(TritonBF16Int4Rowwise):
+    """ROCm FlyDSL BF16xINT4 rowwise GEMM on plain weights, called directly
+    rather than through the op's routing, so every shape times the kernel."""
+
+    def compute(self, x, wq, w_scale, w_zp):
+        from mslk.gemm.flydsl.bf16i4_rowwise_gemm import matmul_bf16i4bf16_rowwise
+
+        return matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+
+    @property
+    def supported(self) -> bool:
+        return super().supported and is_flydsl_available()
+
+
+@register_gemm_op
 class TritonBF16Int4Shuffled(TritonBF16Int4Rowwise):
     """ROCm Triton BF16xINT4 shuffled GEMM (routes to rowwise on AMD)."""
 
