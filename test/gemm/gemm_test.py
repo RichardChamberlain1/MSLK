@@ -2250,8 +2250,11 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
             self.module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp),
             "the check rejects a shape the FlyDSL kernel is meant to take",
         )
-        y = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
-        self._assert_matches_dequantised(y, x, wq, w_scale, w_zp)
+        # The kernel itself, then the op, which must route this call to it.
+        y_kernel = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        self._assert_matches_dequantised(y_kernel, x, wq, w_scale, w_zp)
+        y_op = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        torch.testing.assert_close(y_op, y_kernel, atol=0.0, rtol=0.0)
 
     @parameterized.expand([(K,) for K in (1088, 64, 192, 320)])
     def test_rowwise_k_not_whole_windows_goes_to_triton(self, K: int) -> None:
@@ -2310,7 +2313,7 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         w_scale = torch.rand(K // group_size, N, device=self.device) * 1e-3
         w_zp = torch.randn(K // group_size, N, device=self.device) * 1e-3
         self.assertIsNone(self.module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp))
-        y = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        y = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
         for columns in (slice(0, 64), slice(N - 64, N)):
             self._assert_matches_dequantised(
                 y[:, columns],
@@ -2370,10 +2373,13 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         self.assertIsNone(
             self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
         )
-        y = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        # The kernel itself, then the op, which must route this call to it.
+        y = self.module.matmul_bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
         self.assertEqual(y.shape, (B, M, N))
         for b in range(B):
             self._assert_batch_entry_matches(y, x, wq, w_scale, w_zp, b)
+        y_op = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        torch.testing.assert_close(y_op, y, atol=0.0, rtol=0.0)
 
     def test_batched_k_not_whole_windows_goes_to_triton(self) -> None:
         from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise_batched
@@ -2422,7 +2428,7 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         self.assertIsNone(
             self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
         )
-        y = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        y = self.module.matmul_bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
         last = B - 1
         rows = slice(last * groups, B * groups)
         for columns in (slice(0, 64), slice(N - 64, N)):
