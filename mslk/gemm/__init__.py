@@ -435,6 +435,7 @@ if torch.version.hip is not None:
 
     for _op, _triton_fn in (
         ("bf16i4bf16_rowwise", _int4_gemm.matmul_bf16i4_rowwise),
+        ("bf16i4bf16_rowwise_batched", _int4_gemm.matmul_bf16i4_rowwise_batched),
     ):
         if (
             hasattr(torch.ops, "mslk")

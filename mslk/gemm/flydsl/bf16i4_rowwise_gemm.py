@@ -267,6 +267,35 @@ def bf16i4bf16_rowwise_error(
     )
 
 
+def bf16i4bf16_rowwise_batched_error(
+    X: torch.Tensor,
+    WQ: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_zp: torch.Tensor,
+) -> Optional[str]:
+    """The first rule a ``bf16i4bf16_rowwise_batched`` call breaks, or None if
+    the FlyDSL kernel takes it. Scale and zero are the op's flat
+    ``[B * K / g, N]``, batch entry b's groups at rows ``b * K / g`` onward."""
+    error = _operand_error(X, WQ, w_scale, w_zp)
+    if error is not None:
+        return error
+    if X.dim() != 3 or WQ.dim() != 3:
+        return f"X must be [B, M, K] and WQ [B, N, K / 2], got {tuple(X.shape)} and {tuple(WQ.shape)}"
+    batch, _, k = X.shape
+    if WQ.shape[0] != batch or 2 * WQ.shape[2] != k:
+        return f"X {tuple(X.shape)} and WQ {tuple(WQ.shape)} do not match"
+    n = WQ.shape[1]
+    if w_scale.dim() != 2 or w_scale.shape[1] != n:
+        return f"w_scale must be [B * K / g, {n}], got {tuple(w_scale.shape)}"
+    if w_zp.shape != w_scale.shape:
+        return f"w_zp must be {tuple(w_scale.shape)}, got {tuple(w_zp.shape)}"
+    if batch == 0:
+        return None
+    if w_scale.shape[0] % batch != 0:
+        return f"w_scale's {w_scale.shape[0]} rows do not split into {batch} batch entries"
+    return _shape_error(n, k, w_scale.shape[0] // batch, w_scale.element_size())
+
+
 def _raise_on(error: Optional[str]) -> None:
     torch._check(error is None, lambda: str(error))
 
@@ -289,6 +318,25 @@ def matmul_bf16i4bf16_rowwise(
         # A contraction over nothing sums to zero.
         return output.zero_()
     _run(X, W, w_scale_group, w_zero_group, output, 1, m, n, k)
+    return output
+
+
+def matmul_bf16i4bf16_rowwise_batched(
+    X: torch.Tensor,
+    WQ: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_zp: torch.Tensor,
+) -> torch.Tensor:
+    """FlyDSL impl of ``mslk::bf16i4bf16_rowwise_batched``."""
+    _raise_on(bf16i4bf16_rowwise_batched_error(X, WQ, w_scale, w_zp))
+    batch, m, k = X.shape
+    n = WQ.shape[1]
+    output = X.new_empty((batch, m, n), dtype=torch.bfloat16)
+    if batch == 0 or m == 0 or n == 0:
+        return output
+    if k == 0:
+        return output.zero_()
+    _run(X, WQ, w_scale, w_zp, output, batch, m, n, k)
     return output
 
 
