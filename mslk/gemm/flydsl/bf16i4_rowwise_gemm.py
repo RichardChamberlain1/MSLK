@@ -25,9 +25,11 @@ Tensor contract (matches the Triton and CUDA ops):
 """
 
 import functools
+from math import prod
 from typing import Optional
 
 import torch
+from mslk.flydsl.autotune import next_pow2, prune_by_divisibility, tunable
 from mslk.utils.device import is_gfx942, is_gfx950
 
 # The kernel's K loop advances one 128-k window per step and permutes k inside
@@ -47,6 +49,134 @@ OUT_OF_RANGE = 0x7FFFFFFF
 
 BF16_BYTES = 2
 SCALE_DTYPES = (torch.float32, torch.bfloat16)
+SCALE_DTYPE_NAMES = {torch.float32: "f32", torch.bfloat16: "bf16"}
+
+# Config used when autotuning is off, for every shape and both architectures.
+# Probe P's decode tile: one row of four waves, each wave 16 columns of a
+# 16-row tile, so each weight element is read by exactly one wave.
+DEFAULT_TILE = {
+    "tile_m": 16,
+    "tile_n": 64,
+    "waves_m": 1,
+    "waves_n": 4,
+    "waves_per_eu": 0,
+}
+
+# Candidates swept by autotune, from probe P's decode tile to its M 2048 tile
+# (256 x 128). Configs the kernel cannot build (A loads narrower than 16
+# bytes, LDS overflow) raise when compiled, and the autotuner skips them.
+_TILE_M = (16, 32, 64, 128, 256)
+_TILE_N = (64, 128, 256)
+_WAVE_GRIDS = ((1, 4), (1, 2), (2, 2), (4, 1), (2, 4))
+_WAVES_PER_EU = (0, 2)
+_TILES = tuple(
+    {
+        "tile_m": tm,
+        "tile_n": tn,
+        "waves_m": wm,
+        "waves_n": wn,
+        "waves_per_eu": wpe,
+    }
+    for tm in _TILE_M
+    for tn in _TILE_N
+    for (wm, wn) in _WAVE_GRIDS
+    for wpe in _WAVES_PER_EU
+)
+assert max(_TILE_M + _TILE_N) <= MAX_TILE_EDGE
+_PRUNE = prune_by_divisibility({"tile_n": "n"})
+# N, K, the group size and the scale dtype are compiled in.
+_KEY = ["m_bucket", "n", "k", "group_size", "scale_dtype", "batch"]
+
+
+def _launch_bf16i4_rowwise(
+    X,
+    W,
+    scale,
+    zero,
+    out,
+    m_bucket,
+    n,
+    k,
+    group_size,
+    scale_dtype,
+    batch,
+    *,
+    tile_m,
+    tile_n,
+    waves_m,
+    waves_n,
+    waves_per_eu=0,
+):
+    """Compile (cached) and launch the kernel for one config.
+
+    ``X``/``out`` are the batch's rows stacked, ``[batch * M, K]`` and
+    ``[batch * M, N]``; ``W`` is ``[batch * N, K / 2]``, scale and zero
+    ``[batch * K / group_size, N]``. ``m_bucket`` only feeds the autotune key.
+    FlyDSL names the tuning cache file after this function.
+    """
+    from mslk.flydsl.jit import run_compiled
+    from mslk.flydsl.kernels.gemm.bf16i4_rowwise_gemm import (
+        compile_bf16i4_rowwise_gemm,
+    )
+
+    launcher = compile_bf16i4_rowwise_gemm(
+        n=n,
+        k=k,
+        group_size=group_size,
+        scale_dtype=scale_dtype,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        waves_m=waves_m,
+        waves_n=waves_n,
+        # 0 means the compiler picks.
+        waves_per_eu=None if waves_per_eu <= 0 else waves_per_eu,
+    )
+    run_compiled(
+        launcher,
+        out,
+        X,
+        W,
+        scale,
+        zero,
+        X.shape[0] // batch,
+        batch,
+        torch.cuda.current_stream(X.device),
+    )
+    return out
+
+
+_tuned_bf16i4_rowwise = tunable(
+    configs=_TILES, default=DEFAULT_TILE, key=_KEY, prune=_PRUNE
+)(_launch_bf16i4_rowwise)
+
+
+def _run(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    out: torch.Tensor,
+    batch: int,
+    m: int,
+    n: int,
+    k: int,
+) -> None:
+    # One canonical shape per operand: the compiled launcher fixes each
+    # argument's rank, and is shared by every caller with the same N and K.
+    num_groups = scale.numel() // (batch * n)
+    _tuned_bf16i4_rowwise(
+        X.view(batch * m, k),
+        W.view(batch * n, k // 2),
+        scale.view(batch * num_groups, n),
+        zero.view(batch * num_groups, n),
+        out.view(batch * m, n),
+        next_pow2(m),
+        n,
+        k,
+        k // num_groups,
+        SCALE_DTYPE_NAMES[scale.dtype],
+        batch,
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -139,6 +269,27 @@ def bf16i4bf16_rowwise_error(
 
 def _raise_on(error: Optional[str]) -> None:
     torch._check(error is None, lambda: str(error))
+
+
+def matmul_bf16i4bf16_rowwise(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    w_scale_group: torch.Tensor,
+    w_zero_group: torch.Tensor,
+) -> torch.Tensor:
+    """FlyDSL impl of ``mslk::bf16i4bf16_rowwise``."""
+    _raise_on(bf16i4bf16_rowwise_error(X, W, w_scale_group, w_zero_group))
+    n = W.shape[0]
+    k = X.shape[-1]
+    m = prod(X.shape[:-1])
+    output = X.new_empty((*X.shape[:-1], n), dtype=torch.bfloat16)
+    if m == 0 or n == 0:
+        return output
+    if k == 0:
+        # A contraction over nothing sums to zero.
+        return output.zero_()
+    _run(X, W, w_scale_group, w_zero_group, output, 1, m, n, k)
+    return output
 
 
 # This module registers nothing: the ops are registered (lazily) in
