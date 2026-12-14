@@ -693,23 +693,14 @@ def matmul_bf16i4_rowwise_batched(
 # ---------------------------------------------------------------------------
 # Register as ROCm implementations of mslk:: torch ops
 # ---------------------------------------------------------------------------
-# On ROCm, mslk::bf16i4bf16_rowwise and mslk::bf16i4bf16_rowwise_batched are
-# schema-only (no C++ CUTLASS impl). Importing this module registers the Triton
-# kernels above as the CUDA-dispatch implementations via torch.library.impl,
-# making torch.ops.mslk.bf16i4bf16_rowwise(...) call into Triton on AMD GPUs.
+# On ROCm, mslk::bf16i4bf16_rowwise_batched is schema-only (no C++ CUTLASS
+# impl). Importing this module registers the Triton kernels above as the
+# CUDA-dispatch implementations via torch.library.impl, making
+# torch.ops.mslk.bf16i4bf16_rowwise_batched(...) call into Triton on AMD GPUs.
+# mslk::bf16i4bf16_rowwise is registered in mslk/gemm/__init__.py, which routes
+# each call to FlyDSL or to matmul_bf16i4_rowwise.
 
 if torch.version.hip is not None and hasattr(torch.ops, "mslk"):
-    if hasattr(torch.ops.mslk, "bf16i4bf16_rowwise"):
-
-        @torch.library.impl("mslk::bf16i4bf16_rowwise", "CUDA")
-        def _bf16i4bf16_rowwise_rocm(
-            X: torch.Tensor,
-            W: torch.Tensor,
-            w_scale_group: torch.Tensor,
-            w_zero_group: torch.Tensor,
-        ) -> torch.Tensor:
-            return matmul_bf16i4_rowwise(X, W, w_scale_group, w_zero_group)
-
     if hasattr(torch.ops.mslk, "bf16i4bf16_rowwise_batched"):
 
         @torch.library.impl("mslk::bf16i4bf16_rowwise_batched", "CUDA")
