@@ -2320,6 +2320,120 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
                 w_zp[:, columns].contiguous(),
             )
 
+    def _batched_operands(
+        self,
+        B: int,
+        M: int,
+        N: int,
+        K: int,
+        group_size: int,
+        scale_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """x [B, M, K], wq [B, N, K / 2], and the flat [B * K / g, N] scale and zero."""
+        entries = [
+            self._operands((M, K), N, group_size, scale_dtype) for _ in range(B)
+        ]
+        x = torch.stack([e[0] for e in entries]).contiguous()
+        wq = torch.stack([e[1] for e in entries]).contiguous()
+        w_scale = torch.cat([e[2] for e in entries]).contiguous()
+        w_zp = torch.cat([e[3] for e in entries]).contiguous()
+        return x, wq, w_scale, w_zp
+
+    def _assert_batch_entry_matches(self, y, x, wq, w_scale, w_zp, b: int) -> None:
+        groups = w_scale.shape[0] // x.shape[0]
+        rows = slice(b * groups, (b + 1) * groups)
+        self._assert_matches_dequantised(
+            y[b], x[b], wq[b], w_scale[rows], w_zp[rows]
+        )
+
+    @parameterized.expand(
+        [
+            (1, 16, 1024, 1024, 128, torch.float32),
+            (2, 300, 2048, 7168, 128, torch.bfloat16),
+            (4, 37, 1040, 1024, 64, torch.float32),
+            (8, 1, 13312, 6656, 128, torch.float32),
+            (8, 16, 1000, 6784, 64, torch.float32),
+        ]
+    )
+    def test_batched_matches_dequantised_reference(
+        self,
+        B: int,
+        M: int,
+        N: int,
+        K: int,
+        group_size: int,
+        scale_dtype: torch.dtype,
+    ) -> None:
+        x, wq, w_scale, w_zp = self._batched_operands(
+            B, M, N, K, group_size, scale_dtype
+        )
+        self.assertIsNone(
+            self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
+        )
+        y = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        self.assertEqual(y.shape, (B, M, N))
+        for b in range(B):
+            self._assert_batch_entry_matches(y, x, wq, w_scale, w_zp, b)
+
+    def test_batched_k_not_whole_windows_goes_to_triton(self) -> None:
+        from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise_batched
+
+        x, wq, w_scale, w_zp = self._batched_operands(2, 17, 1024, 192, 64)
+        self.assertIsNotNone(
+            self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
+        )
+        y_op = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        y_triton = matmul_bf16i4_rowwise_batched(x, wq, w_scale, w_zp)
+        torch.testing.assert_close(y_op, y_triton, atol=0.0, rtol=0.0)
+
+    def test_batched_empty_batch(self) -> None:
+        x = torch.empty(0, 16, 1024, dtype=torch.bfloat16, device=self.device)
+        wq = torch.empty(0, 256, 512, dtype=torch.int8, device=self.device)
+        w_scale = torch.empty(0, 256, device=self.device)
+        y = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_scale)
+        self.assertEqual(y.shape, (0, 16, 256))
+
+    def test_batched_graph_capture(self) -> None:
+        x, wq, w_scale, w_zp = self._batched_operands(4, 16, 2048, 1024, 128)
+        torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y_graph = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        x.copy_(torch.randn_like(x) * 0.1)
+        y_eager = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        graph.replay()
+        torch.testing.assert_close(y_graph, y_eager, atol=0.0, rtol=0.0)
+
+    def test_batched_scale_past_2gib(self) -> None:
+        """The flat scale passes 2^31 bytes in total but each entry's stays
+        below: scale and zero are based per entry, so the last entry's scales
+        do not land past the masked-off offset. Each entry's weight is 2 GiB.
+        Checked on the last entry's first and last 64 columns."""
+        B, M, N, K, group_size = 9, 1, 65536, 65536, 64
+        groups = K // group_size
+        self.assertGreaterEqual(B * groups * N * 4, 2**31)
+        self.assertLess(groups * N * 4, 2**31)
+        x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device) * 0.1
+        wq = torch.randint(
+            -128, 128, (B, N, K // 2), dtype=torch.int8, device=self.device
+        )
+        w_scale = torch.rand(B * groups, N, device=self.device) * 1e-3
+        w_zp = torch.randn(B * groups, N, device=self.device) * 1e-3
+        self.assertIsNone(
+            self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
+        )
+        y = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        last = B - 1
+        rows = slice(last * groups, B * groups)
+        for columns in (slice(0, 64), slice(N - 64, N)):
+            self._assert_matches_dequantised(
+                y[last][:, columns],
+                x[last],
+                wq[last][columns].contiguous(),
+                w_scale[rows, columns].contiguous(),
+                w_zp[rows, columns].contiguous(),
+            )
+
 
 @skipUnlessRocm()
 class FP8Int4TritonROCmTest(unittest.TestCase):

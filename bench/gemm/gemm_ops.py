@@ -2203,6 +2203,69 @@ class FlyDSLBF16Int4Rowwise(TritonBF16Int4Rowwise):
 
 
 @register_gemm_op
+class TritonBF16Int4RowwiseBatched(GemmOpBase):
+    """ROCm Triton BF16xINT4 rowwise batched GEMM (a loop over the batch)."""
+
+    def quantize(self, x, w):
+        assert isinstance(x, list) and isinstance(w, list)
+        wq_list, scale_list, zero_list = [], [], []
+        for wi in w:
+            wq_i, scale_i, zero_i = int4_row_quantize_zp(wi)
+            wq_list.append(pack_int4(wq_i))
+            scale_list.append(scale_i)
+            zero_list.append(zero_i)
+        # The op's contract: scale and zero flat, [B * K / g, N].
+        return (
+            torch.stack(x, dim=0).to(torch.bfloat16).contiguous(),
+            torch.stack(wq_list, dim=0).contiguous(),
+            torch.cat(scale_list, dim=0).contiguous(),
+            torch.cat(zero_list, dim=0).contiguous(),
+        )
+
+    def compute(self, x, wq, w_scale, w_zp):
+        from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise_batched
+
+        return matmul_bf16i4_rowwise_batched(x, wq, w_scale, w_zp)
+
+    @property
+    def supported_accelerators(self) -> set[Accelerator]:
+        return {Accelerator.AMD_GFX942, Accelerator.AMD_GFX950}
+
+    @property
+    def supported_gemm_types(self) -> set[GemmType]:
+        return {GemmType.GROUPED}
+
+    @property
+    def compute_dtype(self) -> ComputeDtype:
+        return ComputeDtype.BF16
+
+    @property
+    def input_bytes_per_element(self) -> float:
+        return 2.0
+
+    @property
+    def weight_bytes_per_element(self) -> float:
+        return 0.5  # Int4 weights
+
+
+@register_gemm_op
+class FlyDSLBF16Int4RowwiseBatched(TritonBF16Int4RowwiseBatched):
+    """ROCm FlyDSL BF16xINT4 rowwise batched GEMM on plain weights, called
+    directly rather than through the op's routing."""
+
+    def compute(self, x, wq, w_scale, w_zp):
+        from mslk.gemm.flydsl.bf16i4_rowwise_gemm import (
+            matmul_bf16i4bf16_rowwise_batched,
+        )
+
+        return matmul_bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+
+    @property
+    def supported(self) -> bool:
+        return super().supported and is_flydsl_available()
+
+
+@register_gemm_op
 class TritonBF16Int4Shuffled(TritonBF16Int4Rowwise):
     """ROCm Triton BF16xINT4 shuffled GEMM (routes to rowwise on AMD)."""
 
