@@ -51,19 +51,42 @@ BF16_BYTES = 2
 SCALE_DTYPES = (torch.float32, torch.bfloat16)
 SCALE_DTYPE_NAMES = {torch.float32: "f32", torch.bfloat16: "bf16"}
 
-# Config used when autotuning is off, for every shape and both architectures.
-# Probe P's decode tile: one row of four waves, each wave 16 columns of a
-# 16-row tile, so each weight element is read by exactly one wave.
-DEFAULT_TILE = {
+# Configs used when autotuning is off, one per M range, on both architectures:
+# no single config came within 1.9x of the per-shape best at both decode and
+# M 2048, while these three came within 1.02x, 1.02x and 1.11x of it in their
+# ranges. A row tile taller than M only adds padded MFMA work to each
+# workgroup's walk along K, which sets the time when N gives few workgroups.
+# Calls with next_pow2(M) up to DECODE_M_MAX_BUCKET take the decode config,
+# up to SMALL_M_MAX_BUCKET the small-M config. On gfx950 at K 6656 the decode
+# config was faster than the small-M one at M 32 (N 4096 and 13312), and at
+# N 13312 the small-M config was faster up to M 128 and the large-M one from
+# M 256 (K 6656 and 16384).
+DECODE_M_MAX_BUCKET = 32
+DECODE_TILE = {
     "tile_m": 16,
     "tile_n": 64,
     "waves_m": 1,
     "waves_n": 4,
     "waves_per_eu": 0,
 }
+SMALL_M_MAX_BUCKET = 128
+SMALL_M_TILE = {
+    "tile_m": 32,
+    "tile_n": 64,
+    "waves_m": 1,
+    "waves_n": 4,
+    "waves_per_eu": 0,
+}
+LARGE_M_TILE = {
+    "tile_m": 128,
+    "tile_n": 128,
+    "waves_m": 1,
+    "waves_n": 4,
+    "waves_per_eu": 0,
+}
 
-# Candidates swept by autotune, from probe P's decode tile to its M 2048 tile
-# (256 x 128). Configs the kernel cannot build (A loads narrower than 16
+# Candidates swept by autotune, from a 16 x 64 tile for decode to 256 x 256.
+# Configs the kernel cannot build (A loads narrower than 16
 # bytes, LDS overflow) raise when compiled, and the autotuner skips them.
 _TILE_M = (16, 32, 64, 128, 256)
 _TILE_N = (64, 128, 256)
@@ -112,7 +135,6 @@ def _launch_bf16i4_rowwise(
     ``X``/``out`` are the batch's rows stacked, ``[batch * M, K]`` and
     ``[batch * M, N]``; ``W`` is ``[batch * N, K / 2]``, scale and zero
     ``[batch * K / group_size, N]``. ``m_bucket`` only feeds the autotune key.
-    FlyDSL names the tuning cache file after this function.
     """
     from mslk.flydsl.jit import run_compiled
     from mslk.flydsl.kernels.gemm.bf16i4_rowwise_gemm import compile_bf16i4_rowwise_gemm
@@ -143,9 +165,31 @@ def _launch_bf16i4_rowwise(
     return out
 
 
-_tuned_bf16i4_rowwise = tunable(
-    configs=_TILES, default=DEFAULT_TILE, key=_KEY, prune=_PRUNE
-)(_launch_bf16i4_rowwise)
+def _launcher_named(name):
+    """``_launch_bf16i4_rowwise`` under another ``__name__``, same signature.
+
+    FlyDSL's autotuner keeps one cache file per function name, rewritten
+    whole on each save, so each M range needs its own name for its tuned
+    configs to survive the other's saves.
+    """
+
+    @functools.wraps(_launch_bf16i4_rowwise)
+    def launch(*args, **kwargs):
+        return _launch_bf16i4_rowwise(*args, **kwargs)
+
+    launch.__name__ = launch.__qualname__ = name
+    return launch
+
+
+_tuned_decode = tunable(configs=_TILES, default=DECODE_TILE, key=_KEY, prune=_PRUNE)(
+    _launcher_named("_launch_bf16i4_rowwise_decode")
+)
+_tuned_small_m = tunable(configs=_TILES, default=SMALL_M_TILE, key=_KEY, prune=_PRUNE)(
+    _launcher_named("_launch_bf16i4_rowwise_small_m")
+)
+_tuned_large_m = tunable(configs=_TILES, default=LARGE_M_TILE, key=_KEY, prune=_PRUNE)(
+    _launcher_named("_launch_bf16i4_rowwise_large_m")
+)
 
 
 def _run(
@@ -162,13 +206,20 @@ def _run(
     # One canonical shape per operand: the compiled launcher fixes each
     # argument's rank, and is shared by every caller with the same N and K.
     num_groups = scale.numel() // (batch * n)
-    _tuned_bf16i4_rowwise(
+    m_bucket = next_pow2(m)
+    if m_bucket <= DECODE_M_MAX_BUCKET:
+        tuned = _tuned_decode
+    elif m_bucket <= SMALL_M_MAX_BUCKET:
+        tuned = _tuned_small_m
+    else:
+        tuned = _tuned_large_m
+    tuned(
         X.view(batch * m, k),
         W.view(batch * n, k // 2),
         scale.view(batch * num_groups, n),
         zero.view(batch * num_groups, n),
         out.view(batch * m, n),
-        next_pow2(m),
+        m_bucket,
         n,
         k,
         k // num_groups,
