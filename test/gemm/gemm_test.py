@@ -2330,14 +2330,31 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         )
         self._assert_dequantised_close(y, y_ref)
 
-    def test_batched_flat_scale_raises(self) -> None:
+    def test_batched_flat_scale(self) -> None:
+        # The CUDA op reads scales flat, [B * K/g, N]; the stacked form
+        # quantize_int4_preshuffle returns holds the same bytes.
         B, M, N, K = 2, 16, 512, 1024
         wq, w_scale, w_zp = self._make_stack(B, N, K, 128)
         x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device)
         wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        y_stacked = torch.ops.mslk.bf16i4bf16_shuffled_batched(
+            x, wq_reordered, w_scale, w_zp
+        )
+        y_flat = torch.ops.mslk.bf16i4bf16_shuffled_batched(
+            x, wq_reordered, w_scale.reshape(-1, N), w_zp.reshape(-1, N)
+        )
+        torch.testing.assert_close(y_flat, y_stacked, atol=0, rtol=0)
+
+    def test_batched_flat_scale_not_split_by_batch_raises(self) -> None:
+        B, M, N, K = 2, 16, 512, 1024
+        wq, w_scale, w_zp = self._make_stack(B, N, K, 128)
+        x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        flat_scale = w_scale.reshape(-1, N)[:-1]
+        flat_zero = w_zp.reshape(-1, N)[:-1]
         with self.assertRaisesRegex(RuntimeError, "the scale must be"):
             torch.ops.mslk.bf16i4bf16_shuffled_batched(
-                x, wq_reordered, w_scale.reshape(-1, N), w_zp.reshape(-1, N)
+                x, wq_reordered, flat_scale, flat_zero
             )
 
     def test_reordered_weight_of_wrong_dtype_raises(self) -> None:
@@ -2364,7 +2381,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
         x = torch.randn(10, 256, dtype=torch.bfloat16, device=self.device)
         M_sizes = torch.tensor([4, 6], dtype=torch.int64, device=self.device)
-        with self.assertRaisesRegex(RuntimeError, r"int64 \[3\]"):
+        with self.assertRaisesRegex(RuntimeError, r"int64 or int32 \[3\]"):
             torch.ops.mslk.bf16i4bf16_shuffled_grouped(
                 x, wq_reordered, w_scale, w_zp, M_sizes
             )
@@ -2416,19 +2433,33 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         )
         self._assert_dequantised_close(y, y_ref)
 
-    def test_grouped_int32_m_sizes_raises(self) -> None:
-        wq, w_scale, w_zp = self._make_stack(2, 512, 256, 128)
+    def test_grouped_int32_m_sizes(self) -> None:
+        # The CUDA op takes int32 row counts too; the kernel reads int64, so
+        # the op converts them on the device.
+        wq, w_scale, w_zp = self._make_stack(3, 512, 256, 128)
         wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
-        x = torch.randn(10, 256, dtype=torch.bfloat16, device=self.device)
-        M_sizes = torch.tensor([4, 6], dtype=torch.int32, device=self.device)
-        with self.assertRaisesRegex(RuntimeError, "int64"):
-            torch.ops.mslk.bf16i4bf16_shuffled_grouped(
-                x, wq_reordered, w_scale, w_zp, M_sizes
-            )
+        x = torch.randn(200, 256, dtype=torch.bfloat16, device=self.device)
+        row_counts = [70, 0, 130]
+        y_int64 = torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+            x,
+            wq_reordered,
+            w_scale,
+            w_zp,
+            torch.tensor(row_counts, dtype=torch.int64, device=self.device),
+        )
+        y_int32 = torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+            x,
+            wq_reordered,
+            w_scale,
+            w_zp,
+            torch.tensor(row_counts, dtype=torch.int32, device=self.device),
+        )
+        torch.testing.assert_close(y_int32, y_int64, atol=0, rtol=0)
 
     def test_graph_capture_records_only_the_gemm(self) -> None:
         # The reorder happens before capture, so replaying the graph runs the
-        # GEMM alone; the grouped op reads M_sizes on the device only.
+        # GEMM alone; the grouped op reads M_sizes on the device only, and
+        # converts int32 row counts there too.
         x, _, wq, w_scale, w_zp = self._make_operands(
             (65, 1024), 512, 128, torch.bfloat16
         )
@@ -2438,6 +2469,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         stack_reordered, _ = torch.ops.mslk.preshuffle_i4(stack.clone(), stack_scale)
         x_batched = torch.randn(B, 33, 1024, dtype=torch.bfloat16, device=self.device)
         M_sizes = torch.tensor([70, 0, 130], dtype=torch.int64, device=self.device)
+        M_sizes_int32 = M_sizes.to(torch.int32)
         x_grouped = torch.randn(200, 1024, dtype=torch.bfloat16, device=self.device)
         calls = {
             "2d": lambda: torch.ops.mslk.bf16i4bf16_shuffled(
@@ -2448,6 +2480,10 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             ),
             "grouped": lambda: torch.ops.mslk.bf16i4bf16_shuffled_grouped(
                 x_grouped, stack_reordered, stack_scale, stack_zero, M_sizes
+            ),
+            # The int32 -> int64 conversion is captured with the GEMM.
+            "grouped_int32": lambda: torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+                x_grouped, stack_reordered, stack_scale, stack_zero, M_sizes_int32
             ),
         }
         for name, call in calls.items():

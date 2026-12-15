@@ -19,7 +19,9 @@ Tile selection goes through mslk.flydsl.autotune, as for the grouped GEMM
 otherwise the default comes from ``default_tile_config``, which depends on M.
 
 Tensor contract (2D; the batched and grouped variants add a leading B or G
-to w, scale and zero, and the grouped one takes int64 m_sizes [G]):
+to w, scale and zero, and the grouped one takes m_sizes [G], int64 or int32;
+the batched one also takes scale and zero flat, [B * K / group_size, N], as
+the CUDA op does):
   x     : [..., K] bf16
   w     : [N, K/2] int8, reordered by preshuffle_i4 (N % 16 == 0, K % 64 == 0)
   scale : [K / group_size, N] bf16 or fp32
@@ -318,15 +320,28 @@ def grouped_error(x, w, scale, zero, m_sizes) -> Optional[str]:
     # Read on the device only, so the call stays capturable; the kernel reads
     # one entry per group, so a shorter M_sizes would be read past its end.
     if (
-        m_sizes.dtype != torch.int64
+        m_sizes.dtype not in (torch.int64, torch.int32)
         or m_sizes.device != x.device
         or tuple(m_sizes.shape) != (num_groups,)
     ):
         return (
-            f"M_sizes must be int64 [{num_groups}] on {x.device}, got "
+            f"M_sizes must be int64 or int32 [{num_groups}] on {x.device}, got "
             f"{m_sizes.dtype} {list(m_sizes.shape)} on {m_sizes.device}"
         )
     return _operand_error(x, w, scale, zero, (num_groups,))
+
+
+def _stacked_by_batch(scale: torch.Tensor, batch: int) -> torch.Tensor:
+    """A flat [B * K/g, N] scale or zero point as [B, K/g, N].
+
+    The CUDA op reads the flat form (num_groups = w_scale.size(0) / B in
+    bf16i4bf16_rowwise_batched.cu), and quantize_int4_preshuffle returns the
+    stacked one; both hold the same bytes. Anything else is returned as it is,
+    for batched_error to reject.
+    """
+    if scale.dim() != 2 or batch == 0 or scale.shape[0] % batch:
+        return scale
+    return scale.reshape(batch, scale.shape[0] // batch, scale.shape[1])
 
 
 def _raise_on(op_name: str, error: Optional[str]) -> None:
@@ -470,9 +485,12 @@ def matmul_bf16i4bf16_shuffled_batched(
 ) -> torch.Tensor:
     """x [B, M, K] against B reordered weights [B, N, K/2] -> [B, M, N].
 
-    The scale and zero are [B, K/g, N]; each batch element is one slab of the
-    kernel's "batched" layout.
+    The scale and zero are [B, K/g, N] or flat [B * K/g, N]; each batch element
+    is one slab of the kernel's "batched" layout.
     """
+    if x.dim() == 3:
+        scale = _stacked_by_batch(scale, x.shape[0])
+        zero = _stacked_by_batch(zero, x.shape[0])
     _raise_on("bf16i4bf16_shuffled_batched", batched_error(x, w, scale, zero))
     batch, m, k = x.shape
     n = w.shape[-2]
@@ -488,13 +506,17 @@ def matmul_bf16i4bf16_shuffled_grouped(
     zero: torch.Tensor,
     m_sizes: torch.Tensor,
 ) -> torch.Tensor:
-    """x [M_total, K], groups packed along M with int64 row counts ``m_sizes``
-    [G] on the GPU, against G reordered weights [G, N, K/2] -> [M_total, N].
+    """x [M_total, K], groups packed along M with row counts ``m_sizes`` [G]
+    on the GPU, against G reordered weights [G, N, K/2] -> [M_total, N].
     Rows past sum(m_sizes) are not written.
 
     m_sizes is read on the device only, so the call can be captured in a graph.
+    The kernel reads it as int64, so int32 row counts, which the CUDA op also
+    takes, are converted first, on the device.
     """
     _raise_on("bf16i4bf16_shuffled_grouped", grouped_error(x, w, scale, zero, m_sizes))
+    if m_sizes.dtype == torch.int32:
+        m_sizes = m_sizes.to(torch.int64)
     m_total, k = x.shape
     num_groups, n = w.shape[0], w.shape[-2]
     rows_per_group = m_total // num_groups if num_groups else 0
