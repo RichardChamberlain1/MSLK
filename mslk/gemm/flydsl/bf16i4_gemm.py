@@ -38,8 +38,8 @@ from mslk.flydsl.jit import run_compiled
 from mslk.gemm.flydsl.grouped_dispatch import _BUFFER_LIMIT_BYTES, unused_group_meta
 from mslk.quantize.shuffle import (
     INT4_MFMA_K_GRANULE,
-    INT4_MFMA_ROWS_PER_BLOCK,
     int4_mfma_layout,
+    INT4_MFMA_ROWS_PER_BLOCK,
 )
 from mslk.utils.device import get_gfx_arch_name, is_gfx942, is_gfx950
 
