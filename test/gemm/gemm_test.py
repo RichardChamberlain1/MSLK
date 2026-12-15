@@ -7,7 +7,13 @@
 # pyre-ignore-all-errors[56]
 
 import contextlib
+import glob
 import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 from math import prod, sqrt
 from typing import Optional, Union
@@ -2590,6 +2596,118 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             **tile,
         )
         self._check_against_dequantised(y, x, wq, w_scale, w_zp)
+
+    # The gfx950 hazard of llvm/llvm-project#233970: a packed FP32 FMA, MUL or
+    # ADD whose op_sel makes the low result read src1's high half reads 0 on
+    # lanes 48-63 when it issues next to an MFMA. Its op_sel's second bit is
+    # src1's.
+    PACKED_FP32_READING_SRC1_HIGH = re.compile(
+        r"\bv_pk_(fma|mul|add)_f32\b.*\bop_sel:\[[01],1"
+    )
+
+    # Compiles every tile the guard covers, each into its own dump directory
+    # (the kernel name carries the tile, waves, scale dtype and group size),
+    # and prints how many it compiled.
+    COMPILE_GUARDED_TILES = textwrap.dedent(
+        """
+        import torch
+        from mslk.gemm.flydsl.bf16i4_gemm import (
+            CANDIDATE_TILES, MFMA_TILE, SCALE_DTYPES, default_tile_config,
+            launch, next_pow2,
+        )
+
+        # One 16-column block per wave, where pairing column blocks cannot
+        # apply, and every default tile.
+        tiles = [
+            tile for tile in CANDIDATE_TILES
+            if tile["tile_n"] // tile["waves_n"] == MFMA_TILE
+        ]
+        for m in (1, 16, 32, 64, 128, 256, 2048):
+            default = {
+                "waves_m": 1, "waves_n": 4, "waves_per_eu": 0,
+                **default_tile_config(m, "gfx950"),
+            }
+            if default not in tiles:
+                tiles.append(default)
+        n, k = 512, 1024
+        compiled = 0
+        for tile in tiles:
+            for scale_dtype in (torch.bfloat16, torch.float32):
+                for group_size in (64, 128):
+                    m = tile["tile_m"]
+                    scale = torch.ones(
+                        (k // group_size, n), dtype=scale_dtype, device="cuda"
+                    )
+                    launch(
+                        torch.zeros((m, k), dtype=torch.bfloat16, device="cuda"),
+                        torch.zeros((n, k // 2), dtype=torch.int8, device="cuda"),
+                        scale,
+                        torch.zeros_like(scale),
+                        torch.empty((m, n), dtype=torch.bfloat16, device="cuda"),
+                        next_pow2(m), n, k, group_size, SCALE_DTYPES[scale_dtype],
+                        **tile,
+                    )
+                    compiled += 1
+        torch.cuda.synchronize()
+        print(compiled)
+        """
+    )
+
+    def test_op_sel_pattern_matches_the_hazard_form(self) -> None:
+        # The first line is from the kernel that failed on gfx950
+        # (llvm/llvm-project#233970); the second reads src1's low half.
+        hazard = (
+            "v_pk_fma_f32 v[98:99], v[96:97], v[84:85], v[86:87] "
+            "op_sel:[0,1,0] op_sel_hi:[1,1,0]"
+        )
+        safe = "v_pk_fma_f32 v[54:55], v[52:53], v[84:85], v[56:57] op_sel_hi:[1,0,0]"
+        self.assertIsNotNone(self.PACKED_FP32_READING_SRC1_HIGH.search(hazard))
+        self.assertIsNone(self.PACKED_FP32_READING_SRC1_HIGH.search(safe))
+        self.assertIsNotNone(
+            self.PACKED_FP32_READING_SRC1_HIGH.search(
+                "v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,1]"
+            )
+        )
+
+    def test_no_tile_emits_the_gfx950_op_sel_hazard(self) -> None:
+        # Pairing column blocks keeps LLVM from addressing a shared multiplier
+        # through op_sel, but only where a wave has an even number of 16-column
+        # blocks. With one block per wave, the decode default among them, it
+        # depends on register allocation, and a failure would be silent zeros,
+        # so every such tile is compiled and its ISA searched.
+        if self.arch != "gfx950":
+            self.skipTest("the op_sel hazard is specific to gfx950")
+        with tempfile.TemporaryDirectory() as dump_dir:
+            env = {
+                **os.environ,
+                "FLYDSL_DUMP_IR": "1",
+                "FLYDSL_DUMP_DIR": dump_dir,
+                # Compile every tile here rather than load it from a cache,
+                # which would dump nothing.
+                "FLYDSL_RUNTIME_ENABLE_CACHE": "0",
+                "FLYDSL_RUNTIME_CACHE_DIR": os.path.join(dump_dir, "empty_cache"),
+            }
+            env.pop("MSLK_FLYDSL_DISABLE_JIT", None)
+            run = subprocess.run(
+                [sys.executable, "-c", self.COMPILE_GUARDED_TILES],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+            compiled = int(run.stdout.strip().splitlines()[-1])
+            isa_paths = glob.glob(os.path.join(dump_dir, "*", "*final_isa.s"))
+            self.assertEqual(len(isa_paths), compiled, "a tile's ISA was not dumped")
+            offending = []
+            for path in isa_paths:
+                with open(path) as isa:
+                    offending += [
+                        f"{os.path.basename(os.path.dirname(path))}: {line.strip()}"
+                        for line in isa
+                        if self.PACKED_FP32_READING_SRC1_HIGH.search(line)
+                    ]
+        self.assertEqual(offending, [], "\n".join(offending[:10]))
 
 
 @skipUnlessRocm()
