@@ -2392,27 +2392,63 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
                 x, wq_reordered, w_scale, w_zp, M_sizes
             )
 
-    def test_without_flydsl_the_shuffled_ops_raise(self) -> None:
-        # A FlyDSL older than the minimum counts as absent. Then every
-        # _shuffled call raises: no other backend reads the reordered layout.
+    @parameterized.expand(
+        [("2d",), ("batched_stacked_scale",), ("batched_flat_scale",), ("grouped",)]
+    )
+    def test_without_flydsl_the_shuffled_ops_run_triton(self, case: str) -> None:
+        # A FlyDSL older than the minimum counts as absent. Then the _shuffled
+        # ops undo the reorder and run the Triton kernels that read plain
+        # weights, so they match those kernels on the plain weight exactly.
         from unittest import mock
 
-        x, _, wq, w_scale, w_zp = self._make_operands(
-            (16, 512), 512, 128, torch.bfloat16
+        from mslk.gemm.triton.int4_gemm import (
+            matmul_bf16i4_rowwise,
+            matmul_bf16i4_rowwise_batched,
         )
+        from mslk.gemm.triton.int4_grouped_gemm import matmul_bf16i4_rowwise_grouped
+
+        N, K = 512, 1024
+        if case == "2d":
+            x, _, wq, w_scale, w_zp = self._make_operands(
+                (16, K), N, 128, torch.bfloat16
+            )
+            run_op = torch.ops.mslk.bf16i4bf16_shuffled
+            op_args = (w_scale, w_zp)
+            run_triton = matmul_bf16i4_rowwise
+            triton_args = (w_scale, w_zp)
+        elif case.startswith("batched"):
+            wq, w_scale, w_zp = self._make_stack(2, N, K, 128)
+            x = torch.randn(2, 16, K, dtype=torch.bfloat16, device=self.device)
+            flat_scale, flat_zp = w_scale.reshape(-1, N), w_zp.reshape(-1, N)
+            run_op = torch.ops.mslk.bf16i4bf16_shuffled_batched
+            if case == "batched_stacked_scale":
+                op_args = (w_scale, w_zp)
+            else:
+                op_args = (flat_scale, flat_zp)
+            run_triton = matmul_bf16i4_rowwise_batched
+            triton_args = (flat_scale, flat_zp)
+        else:
+            wq, w_scale, w_zp = self._make_stack(3, N, K, 128)
+            x = torch.randn(200, K, dtype=torch.bfloat16, device=self.device)
+            m_sizes = torch.tensor([70, 0, 130], dtype=torch.int32, device=self.device)
+            run_op = torch.ops.mslk.bf16i4bf16_shuffled_grouped
+            op_args = (w_scale, w_zp, m_sizes)
+            run_triton = matmul_bf16i4_rowwise_grouped
+            triton_args = (w_scale, w_zp, m_sizes)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+
         flydsl_module_lookup = mslk.gemm._flydsl_gemm_module
         flydsl_module_lookup.cache_clear()
         try:
-            with (
-                mock.patch(
-                    "mslk.flydsl.common.is_flydsl_version_at_least",
-                    return_value=False,
-                ),
-                self.assertRaisesRegex(RuntimeError, "requires the FlyDSL"),
+            with mock.patch(
+                "mslk.flydsl.common.is_flydsl_version_at_least", return_value=False
             ):
-                torch.ops.mslk.bf16i4bf16_shuffled(x, wq, w_scale, w_zp)
+                y = run_op(x, wq_reordered, *op_args)
         finally:
             flydsl_module_lookup.cache_clear()
+
+        y_triton = run_triton(x, wq, *triton_args)
+        torch.testing.assert_close(y, y_triton, atol=0, rtol=0)
 
     @parameterized.expand(
         [

@@ -7,7 +7,11 @@
 import unittest
 
 import torch
-from mslk.quantize.shuffle import int4_mfma_layout, preshuffle_int4_mfma
+from mslk.quantize.shuffle import (
+    int4_mfma_layout,
+    preshuffle_int4_mfma,
+    unshuffle_int4_mfma,
+)
 from parameterized import parameterized
 
 
@@ -109,6 +113,28 @@ class BF16Int4LayoutTest(unittest.TestCase):
         self.assertEqual(tuple(reordered.shape), (3, 32, 96))
         for index in range(3):
             torch.testing.assert_close(reordered[index], preshuffle_int4_mfma(W[index]))
+
+    @parameterized.expand(
+        [
+            ("one_block", (16, 64)),
+            ("half_window_only", (16, 32)),
+            ("full_and_half_windows", (32, 160)),
+            ("stacked", (3, 32, 96)),
+        ]
+    )
+    def test_unshuffle_restores_the_plain_weight(
+        self, _name: str, shape: tuple[int, ...]
+    ) -> None:
+        torch.manual_seed(0)
+        W = torch.randint(-128, 128, shape, dtype=torch.int8)
+        restored = unshuffle_int4_mfma(preshuffle_int4_mfma(W))
+        self.assertTrue(torch.equal(restored, W))
+
+    def test_unshuffle_rejects_shapes_without_a_reordered_form(self) -> None:
+        with self.assertRaises(ValueError):
+            unshuffle_int4_mfma(torch.zeros((24, 32), dtype=torch.int8))
+        with self.assertRaises(ValueError):
+            unshuffle_int4_mfma(torch.zeros((16, 24), dtype=torch.int8))
 
 
 if __name__ == "__main__":

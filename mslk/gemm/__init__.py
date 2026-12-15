@@ -30,7 +30,7 @@ import torch._utils_internal  # noqa: E402
 torch._utils_internal.REQUIRES_SET_PYTHON_MODULE = False
 
 import torch  # noqa: E402
-from mslk.utils.device import get_gfx_arch_name, gfx_arch_in  # noqa: E402
+from mslk.utils.device import gfx_arch_in  # noqa: E402
 
 from . import _meta  # noqa: F401, E402
 
@@ -103,9 +103,7 @@ if torch.version.hip is not None:
     # inside mlirRegisterAllDialects. No `except` can catch that.
     #
     # Targets that want the FlyDSL kernels depend on flydsl_ops themselves; the
-    # lazy imports below then resolve. Without them, the ops that have a Triton
-    # fallback run on Triton, while the three BF16 x INT4 _shuffled ops raise
-    # RuntimeError, as they do on a GPU other than gfx942/gfx950.
+    # lazy imports below then resolve, and Triton serves everyone else.
     def _min_flydsl() -> str:
         """The oldest FlyDSL the kernels run on, for error messages."""
         from mslk.flydsl.common import MIN_FLYDSL_VERSION
@@ -163,22 +161,16 @@ if torch.version.hip is not None:
         except RuntimeError:
             pass  # already registered (e.g. module imported more than once)
 
-    def _bf16i4_flydsl_dispatch(op_name: str, X: torch.Tensor) -> ModuleType:
-        """The FlyDSL BF16 x INT4 dispatcher, or RuntimeError when this process
-        has not opted into it or the GPU is not one it supports."""
+    def _bf16i4_shuffled_backend() -> ModuleType:
+        """The module that serves the BF16 x INT4 _shuffled ops: the FlyDSL
+        kernel where it is opted into and runs on this GPU, Triton otherwise.
+        Both modules expose the same matmul_<op> entry points."""
         mod = _flydsl_gemm_module("bf16i4_gemm")
-        if mod is None:
-            raise RuntimeError(
-                f"mslk::{op_name} requires the FlyDSL backend, version "
-                f"{_min_flydsl()} or newer. Add //mslk/mslk/gemm:flydsl_ops to "
-                "your target's deps."
-            )
-        if not mod.is_supported():
-            raise RuntimeError(
-                f"mslk::{op_name} on ROCm runs on {', '.join(mod.SUPPORTED_ARCHS)}, "
-                f"not {get_gfx_arch_name()}."
-            )
-        return mod
+        if mod is not None and mod.is_supported():
+            return mod
+        from .triton import int4_shuffled_gemm
+
+        return int4_shuffled_gemm
 
     def _bf16i4bf16_shuffled_rocm(
         X: torch.Tensor,
@@ -186,8 +178,8 @@ if torch.version.hip is not None:
         w_scale_group: torch.Tensor,
         w_zero_group: torch.Tensor,
     ) -> torch.Tensor:
-        mod = _bf16i4_flydsl_dispatch("bf16i4bf16_shuffled", X)
-        return mod.matmul_bf16i4bf16_shuffled(X, W, w_scale_group, w_zero_group)
+        backend = _bf16i4_shuffled_backend()
+        return backend.matmul_bf16i4bf16_shuffled(X, W, w_scale_group, w_zero_group)
 
     def _bf16i4bf16_shuffled_batched_rocm(
         X: torch.Tensor,
@@ -195,8 +187,8 @@ if torch.version.hip is not None:
         w_scale: torch.Tensor,
         w_zp: torch.Tensor,
     ) -> torch.Tensor:
-        mod = _bf16i4_flydsl_dispatch("bf16i4bf16_shuffled_batched", X)
-        return mod.matmul_bf16i4bf16_shuffled_batched(X, WQ, w_scale, w_zp)
+        backend = _bf16i4_shuffled_backend()
+        return backend.matmul_bf16i4bf16_shuffled_batched(X, WQ, w_scale, w_zp)
 
     def _bf16i4bf16_shuffled_grouped_rocm(
         X: torch.Tensor,
@@ -205,14 +197,16 @@ if torch.version.hip is not None:
         w_zero_group: torch.Tensor,
         M_sizes: torch.Tensor,
     ) -> torch.Tensor:
-        mod = _bf16i4_flydsl_dispatch("bf16i4bf16_shuffled_grouped", X)
-        return mod.matmul_bf16i4bf16_shuffled_grouped(
+        backend = _bf16i4_shuffled_backend()
+        return backend.matmul_bf16i4bf16_shuffled_grouped(
             X, WQ, w_scale_group, w_zero_group, M_sizes
         )
 
     # The _shuffled ops take the weights preshuffle_i4 reorders into the FlyDSL
-    # kernel's layout, and only that kernel reads them. bf16i4bf16_rowwise
-    # takes plain weights and stays on Triton (mslk/gemm/triton/int4_gemm.py).
+    # kernel's layout. The FlyDSL kernel reads them directly; the Triton
+    # backend undoes the reorder per call (mslk/gemm/triton/int4_shuffled_gemm.py).
+    # bf16i4bf16_rowwise takes plain weights and stays on Triton
+    # (mslk/gemm/triton/int4_gemm.py).
     for _bf16i4_op, _bf16i4_impl in (
         ("bf16i4bf16_shuffled", _bf16i4bf16_shuffled_rocm),
         ("bf16i4bf16_shuffled_batched", _bf16i4bf16_shuffled_batched_rocm),
