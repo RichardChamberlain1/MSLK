@@ -6,14 +6,13 @@
 
 # pyre-unsafe
 
-"""Host dispatch for the FlyDSL BF16 x INT4 GEMM behind the _shuffled ops.
+"""The FlyDSL BF16 x INT4 GEMM behind the three _shuffled ops on ROCm.
 
-The op layer checks the weight with ``int4_mfma_shape_error`` and
-``preshuffle_i4_reorders`` (in mslk.quantize.shuffle, shared with the
-producer) and the call with
-``call_error``, then runs ``bf16i4bf16_shuffled_flydsl``, its ``_batched`` or
-its ``_grouped`` variant on a weight already in the kernel's reordered layout.
-This module picks the tile and launches.
+``matmul_bf16i4bf16_shuffled``, its ``_batched`` and its ``_grouped`` variant
+check their operands, pick a tile and launch the kernel. They take the weight
+as preshuffle_i4 leaves it, reordered into the kernel's layout, and trust that
+layout as the CUDA ops trust theirs: a plain weight gives wrong results, not an
+error.
 
 Tile selection goes through mslk.flydsl.autotune, as for the grouped GEMM
 (grouped_dispatch.py): tuning runs only when MSLK_AUTOTUNE_ENABLE is set, and
@@ -22,7 +21,7 @@ otherwise the default comes from ``default_tile_config``, which depends on M.
 Tensor contract (2D; the batched and grouped variants add a leading B or G
 to w, scale and zero, and the grouped one takes int64 m_sizes [G]):
   x     : [..., K] bf16
-  w     : [ceil(N / 16), 8 * K] int8, the reordered INT4 weight
+  w     : [N, K/2] int8, reordered by preshuffle_i4 (N % 16 == 0, K % 64 == 0)
   scale : [K / group_size, N] bf16 or fp32
   zero  : same shape and dtype as scale
   out   : [..., N] bf16
@@ -34,7 +33,12 @@ from typing import Optional
 import torch
 from mslk.flydsl.autotune import next_pow2, prune_by_divisibility, tunable
 from mslk.flydsl.jit import run_compiled
-from mslk.quantize.shuffle import INT4_MFMA_LARGEST_TILE_M, int4_mfma_layout
+from mslk.gemm.flydsl.grouped_dispatch import _BUFFER_LIMIT_BYTES
+from mslk.quantize.shuffle import (
+    INT4_MFMA_K_GRANULE,
+    INT4_MFMA_ROWS_PER_BLOCK,
+    int4_mfma_layout,
+)
 
 SUPPORTED_ARCHS = ("gfx942", "gfx950")
 
@@ -67,11 +71,11 @@ UNROLLED_K_LOOP_TILE_K = 64
 # that only at tile_k = 128.
 SMALLEST_TILE_M = 16
 SMALLEST_TILE_M_TILE_K = 128
-LARGEST_TILE_M = INT4_MFMA_LARGEST_TILE_M
+LARGEST_TILE_M = 256
 
 _CANDIDATE_TILE_M = (16, 32, 64, 128, 256)
-# The producer's per-tile byte bound (int4_mfma_shape_error) is evaluated at
-# LARGEST_TILE_M, so no candidate may exceed it.
+# The per-tile byte bound (_shape_error) is evaluated at LARGEST_TILE_M, so no
+# candidate may exceed it.
 assert max(_CANDIDATE_TILE_M) <= LARGEST_TILE_M
 _CANDIDATE_TILE_N = (64, 128, 256)
 _CANDIDATE_TILE_K = (64, 128)
@@ -204,28 +208,133 @@ def _unused_m_sizes(device: torch.device) -> torch.Tensor:
     return torch.zeros((1,), dtype=torch.int64, device=device)
 
 
-def call_error(
-    x: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor
-) -> Optional[str]:
-    """Why bf16i4_gemm cannot run this call, or None if it can.
+# Limits of the kernel's addressing.
+# Masked lanes are sent to byte offset 0x7FFFFFFF, which is dropped only if it is
+# past the descriptor's end, so one tile of A or of the output must stay below it.
+_MASKED_DESCRIPTOR_LIMIT_BYTES = 0x7FFFFFFF
+# FlyDSL packs each tensor extent as int32, and the weight goes to the kernel as
+# one row per 16-row block.
+_EXTENT_LIMIT = 1 << 31
 
-    Checks what only a call has: the device, the activation and the zero point.
-    The weight's own limits are ``int4_mfma_weight_error``'s; M has none, since
-    the kernel addresses A and the output one tile at a time.
+
+# The operand rules of the _shuffled ops. Each function returns the message of
+# the first rule a call breaks, or None when it is valid.
+
+
+def _shape_error(
+    n: int, k: int, group_size: int, scale_dtype: torch.dtype
+) -> Optional[str]:
+    """The shapes the kernel runs, from N, K, the group size and the scale dtype.
+
+    M has no limit: the kernel addresses A and the output one tile at a time.
     """
+    if k % INT4_MFMA_K_GRANULE or n % INT4_MFMA_ROWS_PER_BLOCK:
+        return (
+            f"N = {n} and K = {k} must be multiples of {INT4_MFMA_ROWS_PER_BLOCK} "
+            f"and {INT4_MFMA_K_GRANULE}, the reordered layout's blocks"
+        )
+    if group_size % INT4_MFMA_K_GRANULE:
+        return f"the group size {group_size} is not a multiple of {INT4_MFMA_K_GRANULE}"
+    if scale_dtype not in SCALE_DTYPES:
+        return f"the scale dtype {scale_dtype} is not one of {list(SCALE_DTYPES)}"
+    row_block_bytes = int4_mfma_layout(k).row_block_bytes
+    if row_block_bytes >= _EXTENT_LIMIT:
+        return f"one 16-row block of the weight ({row_block_bytes} B) reaches 2^31 B"
+    scale_bytes = (k // group_size) * n * (torch.finfo(scale_dtype).bits // 8)
+    for operand, nbytes in {"weight": n * k // 2, "scale": scale_bytes}.items():
+        if nbytes >= _BUFFER_LIMIT_BYTES:
+            return f"the {operand} of one group ({nbytes} B) reaches 4 GiB"
+    largest_tile_bytes = {
+        "activation": LARGEST_TILE_M * k * 2,
+        "output": LARGEST_TILE_M * n * 2,
+    }
+    for operand, nbytes in largest_tile_bytes.items():
+        if nbytes >= _MASKED_DESCRIPTOR_LIMIT_BYTES:
+            return (
+                f"one {LARGEST_TILE_M}-row tile of the {operand} ({nbytes} B) "
+                "reaches 0x7FFFFFFF B"
+            )
+    return None
+
+
+def _operand_error(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    stack_dims: tuple,
+) -> Optional[str]:
+    """The rules the three ops share; ``stack_dims`` is () or (B,) or (G,)."""
     if not (x.is_cuda and torch.version.hip is not None):
         return "the activation is not on a ROCm GPU"
-    arch = _device_arch(x.device)
-    if arch not in SUPPORTED_ARCHS:
-        return f"{arch} is not one of {SUPPORTED_ARCHS}"
-    if x.dtype != torch.bfloat16 or x.dim() not in (2, 3):
-        return f"the activation must be bf16 [M, K] or [B, M, K], got {x.dtype} {list(x.shape)}"
+    if x.dtype != torch.bfloat16:
+        return f"the activation must be bf16, got {x.dtype}"
+    if not (x.device == w.device == scale.device == zero.device):
+        return "the activation, weight, scale and zero point must be on one device"
+    stack = list(stack_dims)
+    if w.dim() != len(stack) + 2 or list(w.shape[:-2]) != stack:
+        return f"the weight must be {[*stack, 'N', 'K/2']}, got {list(w.shape)}"
+    if scale.dim() != len(stack) + 2 or list(scale.shape[:-2]) != stack:
+        return f"the scale must be {[*stack, 'K/g', 'N']}, got {list(scale.shape)}"
     if zero.dtype != scale.dtype or zero.shape != scale.shape:
         return (
             f"the zero point {zero.dtype} {list(zero.shape)} does not match "
             f"the scale {scale.dtype} {list(scale.shape)}"
         )
-    return None
+    # int8, as pack_int4 produces; the kernel reads its bytes.
+    if w.dtype != torch.int8:
+        return f"the weight must be int8, got {w.dtype}"
+    # The kernel views the weight's bytes in place; a copy would cost a pass
+    # over the weight on every call.
+    if not w.is_contiguous():
+        return "the weight must be contiguous"
+    n, k = w.shape[-2], x.shape[-1]
+    if 2 * w.shape[-1] != k:
+        return f"the weight {list(w.shape)} does not hold K = {k} (from the activation)"
+    num_scale_groups = scale.shape[-2]
+    if scale.shape[-1] != n or num_scale_groups == 0 or k % num_scale_groups:
+        return f"the scale {list(scale.shape)} is not [K/g, N] for N = {n}, K = {k}"
+    return _shape_error(n, k, k // num_scale_groups, scale.dtype)
+
+
+def shuffled_error(x, w, scale, zero) -> Optional[str]:
+    """``bf16i4bf16_shuffled``."""
+    if x.dim() not in (2, 3):
+        return f"the activation must be [M, K] or [B, M, K], got {list(x.shape)}"
+    return _operand_error(x, w, scale, zero, ())
+
+
+def batched_error(x, w, scale, zero) -> Optional[str]:
+    """``bf16i4bf16_shuffled_batched``."""
+    if x.dim() != 3:
+        return f"the activation must be [B, M, K], got {list(x.shape)}"
+    return _operand_error(x, w, scale, zero, (x.shape[0],))
+
+
+def grouped_error(x, w, scale, zero, m_sizes) -> Optional[str]:
+    """``bf16i4bf16_shuffled_grouped``."""
+    if x.dim() != 2 or w.dim() != 3:
+        return (
+            "the activation must be [M_total, K] and the weight [G, N, K/2], got "
+            f"{list(x.shape)} and {list(w.shape)}"
+        )
+    num_groups = w.shape[0]
+    # Read on the device only, so the call stays capturable; the kernel reads
+    # one entry per group, so a shorter M_sizes would be read past its end.
+    if (
+        m_sizes.dtype != torch.int64
+        or m_sizes.device != x.device
+        or tuple(m_sizes.shape) != (num_groups,)
+    ):
+        return (
+            f"M_sizes must be int64 [{num_groups}] on {x.device}, got "
+            f"{m_sizes.dtype} {list(m_sizes.shape)} on {m_sizes.device}"
+        )
+    return _operand_error(x, w, scale, zero, (num_groups,))
+
+
+def _raise_on(op_name: str, error: Optional[str]) -> None:
+    torch._check(error is None, lambda: f"mslk::{op_name}: {error}")
 
 
 def launch(
@@ -292,9 +401,9 @@ def launch(
     # Every operand is addressed as flat bytes by the kernel, so its shape only
     # has to keep each extent below 2^31. x, out, scale and zero go in
     # their natural shape; the reordered weight goes as one row per 16-row
-    # block, which int4_mfma_shape_error keeps below the limit.
-    weight_row_blocks = w_reordered.view(torch.uint8).reshape(
-        -1, int4_mfma_layout(n, k).row_block_bytes
+    # block, which _shape_error keeps below the limit.
+    weight_row_blocks = w_reordered.view(torch.uint8).view(
+        -1, int4_mfma_layout(k).row_block_bytes
     )
     run_compiled(
         launcher,
@@ -348,37 +457,35 @@ def _run(x_rows, w, scale, zero, n, rows_per_group, num_groups, layout, m_sizes)
     return out
 
 
-def bf16i4bf16_shuffled_flydsl(
+def matmul_bf16i4bf16_shuffled(
     x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor
 ) -> torch.Tensor:
-    """x [..., K] @ dequant(w).T -> [..., N] bf16, w reordered [ceil(N/16), 8K].
-
-    N is the scale's last dimension, since the weight's leading dimension is
-    ceil(N / 16).
-    """
+    """x [..., K] @ dequant(w).T -> [..., N] bf16, w reordered [N, K/2]."""
+    _raise_on("bf16i4bf16_shuffled", shuffled_error(x, w, scale, zero))
     k = x.shape[-1]
-    n = scale.shape[-1]
+    n = w.shape[-2]
     x_rows = x.reshape(-1, k).contiguous()
     out = _run(x_rows, w, scale, zero, n, x_rows.shape[0], 1, "batched", None)
     return out.view(*x.shape[:-1], n)
 
 
-def bf16i4bf16_shuffled_batched_flydsl(
+def matmul_bf16i4bf16_shuffled_batched(
     x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor
 ) -> torch.Tensor:
-    """x [B, M, K] against B reordered weights [B, ceil(N/16), 8K] -> [B, M, N].
+    """x [B, M, K] against B reordered weights [B, N, K/2] -> [B, M, N].
 
     The scale and zero are [B, K/g, N]; each batch element is one slab of the
     kernel's "batched" layout.
     """
+    _raise_on("bf16i4bf16_shuffled_batched", batched_error(x, w, scale, zero))
     batch, m, k = x.shape
-    n = scale.shape[-1]
+    n = w.shape[-2]
     x_rows = x.reshape(-1, k).contiguous()
     out = _run(x_rows, w, scale, zero, n, m, batch, "batched", None)
     return out.view(batch, m, n)
 
 
-def bf16i4bf16_shuffled_grouped_flydsl(
+def matmul_bf16i4bf16_shuffled_grouped(
     x: torch.Tensor,
     w: torch.Tensor,
     scale: torch.Tensor,
@@ -386,14 +493,14 @@ def bf16i4bf16_shuffled_grouped_flydsl(
     m_sizes: torch.Tensor,
 ) -> torch.Tensor:
     """x [M_total, K], groups packed along M with int64 row counts ``m_sizes``
-    [G] on the GPU, against G reordered weights [G, ceil(N/16), 8K] ->
-    [M_total, N]. Rows past sum(m_sizes) are not written.
+    [G] on the GPU, against G reordered weights [G, N, K/2] -> [M_total, N].
+    Rows past sum(m_sizes) are not written.
 
     m_sizes is read on the device only, so the call can be captured in a graph.
     """
+    _raise_on("bf16i4bf16_shuffled_grouped", grouped_error(x, w, scale, zero, m_sizes))
     m_total, k = x.shape
-    num_groups = w.shape[0]
-    n = scale.shape[-1]
+    num_groups, n = w.shape[0], w.shape[-2]
     rows_per_group = m_total // num_groups if num_groups else 0
     return _run(
         x.contiguous(), w, scale, zero, n, rows_per_group, num_groups, "sizes", m_sizes

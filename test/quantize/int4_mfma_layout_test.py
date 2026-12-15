@@ -11,9 +11,9 @@ from mslk.quantize.shuffle import int4_mfma_layout, preshuffle_int4_mfma
 from parameterized import parameterized
 
 
-def reordered_position(n: int, k: int, n_rows: int, k_total: int) -> tuple[int, int]:
+def reordered_position(n: int, k: int, k_total: int) -> tuple[int, int]:
     """Byte offset and nibble (0 low, 1 high) of weight (n, k) in the flattened reordered weight."""
-    layout = int4_mfma_layout(n_rows, k_total)
+    layout = int4_mfma_layout(k_total)
     row_block, row = divmod(n, 16)
     window, k_in_window = divmod(k, 128)
     in_half_window = window == layout.full_windows
@@ -43,30 +43,26 @@ class BF16Int4LayoutTest(unittest.TestCase):
             ("one_block", 16, 128),
             ("half_window_only", 16, 64),
             ("full_and_half_windows", 32, 320),
-            ("n_tail", 24, 256),
-            ("n_tail_and_half_window", 17, 192),
+            ("two_row_blocks_and_half_window", 32, 192),
             ("several_row_blocks", 48, 512),
         ]
     )
     def test_matches_reordered_position(self, _name: str, n: int, k: int) -> None:
         torch.manual_seed(0)
         W = torch.randint(-128, 128, (n, k // 2), dtype=torch.int8)
-        layout = int4_mfma_layout(n, k)
 
         reordered_2d = preshuffle_int4_mfma(W)
 
         self.assertEqual(reordered_2d.dtype, torch.int8)
-        self.assertEqual(
-            tuple(reordered_2d.shape), (layout.n_padded // 16, layout.row_block_bytes)
-        )
+        self.assertEqual(tuple(reordered_2d.shape), tuple(W.shape))
         reordered = reordered_2d.reshape(-1)
         nibble_written = torch.zeros(reordered.numel(), 2, dtype=torch.bool)
-        for row in range(layout.n_padded):
+        for row in range(n):
             for col in range(k):
-                offset, nibble = reordered_position(row, col, n, k)
+                offset, nibble = reordered_position(row, col, k)
                 byte = int(reordered[offset]) & 0xFF
                 got = (byte >> 4) if nibble else (byte & 0xF)
-                want = stored_nibble(W, row, col) if row < n else 0
+                want = stored_nibble(W, row, col)
                 self.assertEqual(got, want, f"weight (n={row}, k={col})")
                 self.assertFalse(nibble_written[offset, nibble], "slot reused")
                 nibble_written[offset, nibble] = True
@@ -101,11 +97,16 @@ class BF16Int4LayoutTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             preshuffle_int4_mfma(torch.zeros((16, 24), dtype=torch.int8))
 
+    def test_rejects_n_not_multiple_of_16(self) -> None:
+        # The layout fills whole 16-row blocks, which [N, K/2] cannot hold.
+        with self.assertRaises(ValueError):
+            preshuffle_int4_mfma(torch.zeros((24, 32), dtype=torch.int8))
+
     def test_3d_is_reordered_slice_by_slice(self) -> None:
         torch.manual_seed(0)
-        W = torch.randint(-128, 128, (3, 24, 96), dtype=torch.int8)
+        W = torch.randint(-128, 128, (3, 32, 96), dtype=torch.int8)
         reordered = preshuffle_int4_mfma(W)
-        self.assertEqual(tuple(reordered.shape), (3, 2, 16 * 96))
+        self.assertEqual(tuple(reordered.shape), (3, 32, 96))
         for index in range(3):
             torch.testing.assert_close(reordered[index], preshuffle_int4_mfma(W[index]))
 
