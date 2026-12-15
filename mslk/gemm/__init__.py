@@ -30,7 +30,7 @@ import torch._utils_internal  # noqa: E402
 torch._utils_internal.REQUIRES_SET_PYTHON_MODULE = False
 
 import torch  # noqa: E402
-from mslk.utils.device import gfx_arch_in  # noqa: E402
+from mslk.utils.device import get_gfx_arch_name, gfx_arch_in  # noqa: E402
 
 from . import _meta  # noqa: F401, E402
 
@@ -173,11 +173,10 @@ if torch.version.hip is not None:
                 f"{_min_flydsl()} or newer. Add //mslk/mslk/gemm:flydsl_ops to "
                 "your target's deps."
             )
-        arch = mod._device_arch(X.device)
-        if arch not in mod.SUPPORTED_ARCHS:
+        if not mod.is_supported():
             raise RuntimeError(
                 f"mslk::{op_name} on ROCm runs on {', '.join(mod.SUPPORTED_ARCHS)}, "
-                f"not {arch}."
+                f"not {get_gfx_arch_name()}."
             )
         return mod
 

@@ -33,12 +33,13 @@ from typing import Optional
 import torch
 from mslk.flydsl.autotune import next_pow2, prune_by_divisibility, tunable
 from mslk.flydsl.jit import run_compiled
-from mslk.gemm.flydsl.grouped_dispatch import _BUFFER_LIMIT_BYTES
+from mslk.gemm.flydsl.grouped_dispatch import _BUFFER_LIMIT_BYTES, unused_group_meta
 from mslk.quantize.shuffle import (
     INT4_MFMA_K_GRANULE,
     INT4_MFMA_ROWS_PER_BLOCK,
     int4_mfma_layout,
 )
+from mslk.utils.device import get_gfx_arch_name, is_gfx942, is_gfx950
 
 SUPPORTED_ARCHS = ("gfx942", "gfx950")
 
@@ -155,7 +156,7 @@ def _prune(configs, named_args, **kwargs):
 
     divisible = _prune_by_divisibility(configs, named_args, **kwargs)
     m_bucket = named_args["m_bucket"]
-    arch = _device_arch(named_args["x"].device)
+    arch = _arch()
     capacity = lds_capacity_bytes(arch)
     kept = []
     for config in divisible:
@@ -192,20 +193,15 @@ def default_tile_config(m: int, arch: str) -> dict:
     }
 
 
-@functools.lru_cache(maxsize=8)
-def _device_arch(device: torch.device) -> str:
-    """The gfx target of ``device``, without feature suffixes (gfx942:sramecc+ -> gfx942)."""
-    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+def is_supported() -> bool:
+    """Whether the kernel runs on this GPU."""
+    return is_gfx942() or is_gfx950()
 
 
-@functools.lru_cache(maxsize=8)
-def _unused_m_sizes(device: torch.device) -> torch.Tensor:
-    """Stand-in for the kernel's m_sizes operand, which the batched layout never reads.
-
-    Cached so that a call allocates nothing and the address stays stable under
-    CUDA-graph capture, as grouped_dispatch.unused_group_meta.
-    """
-    return torch.zeros((1,), dtype=torch.int64, device=device)
+@functools.lru_cache(maxsize=1)
+def _arch() -> str:
+    """The current GPU's gfx target, without feature suffixes (gfx942:sramecc+ -> gfx942)."""
+    return get_gfx_arch_name().split(":")[0]
 
 
 # Limits of the kernel's addressing.
@@ -376,7 +372,7 @@ def launch(
     if layout == "batched":
         rows_per_slab = m_total // num_groups
         num_m_tiles = -(-rows_per_slab // tile_m)
-        m_sizes = _unused_m_sizes(x.device)
+        m_sizes = unused_group_meta(x.device)
     else:
         # Each group's last tile may be partial, so one extra tile per group
         # bounds the count without reading m_sizes on the host.
@@ -424,7 +420,7 @@ def launch(
 
 
 def _default_for_call(args) -> dict:
-    return default_tile_config(args["m_bucket"], _device_arch(args["x"].device))
+    return default_tile_config(args["m_bucket"], _arch())
 
 
 _tuned_launch = tunable(

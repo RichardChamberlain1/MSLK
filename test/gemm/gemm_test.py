@@ -45,7 +45,12 @@ from mslk.testing.device import (
     skipUnlessGfxArch,
     skipUnlessRocm,
 )
-from mslk.utils.device import compute_capability_in, gfx_arch_in, supports_float8_fnuz
+from mslk.utils.device import (
+    compute_capability_in,
+    gfx_arch_in,
+    is_gfx950,
+    supports_float8_fnuz,
+)
 
 if torch.cuda.is_available():
     from mslk.gemm.flydsl.preshuffle_gemm import (
@@ -1996,7 +2001,6 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.device = "cuda"
         from mslk.gemm.flydsl.bf16i4_gemm import (
-            _device_arch,
             default_tile_config,
             launch,
             next_pow2,
@@ -2005,7 +2009,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         )
         from mslk.quantize.shuffle import preshuffle_int4_mfma
 
-        cls.arch = _device_arch(torch.device(cls.device))
+        cls.arch = "gfx950" if is_gfx950() else "gfx942"
         cls.shuffled_error = staticmethod(shuffled_error)
         cls.default_tile_config = staticmethod(default_tile_config)
         cls.launch = staticmethod(launch)
