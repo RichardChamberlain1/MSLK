@@ -166,7 +166,7 @@ if torch.version.hip is not None:
     def _bf16i4_flydsl_dispatch(op_name: str, X: torch.Tensor) -> ModuleType:
         """The FlyDSL BF16 x INT4 dispatcher, or RuntimeError when this process
         has not opted into it or the GPU is not one it supports."""
-        mod = _flydsl_gemm_module("bf16i4bf16_dispatch")
+        mod = _flydsl_gemm_module("bf16i4_gemm")
         if mod is None:
             raise RuntimeError(
                 f"mslk::{op_name} requires the FlyDSL backend, version "

@@ -1994,7 +1994,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.device = "cuda"
-        from mslk.gemm.flydsl.bf16i4bf16_dispatch import (
+        from mslk.gemm.flydsl.bf16i4_gemm import (
             _device_arch,
             call_error,
             default_tile_config,
