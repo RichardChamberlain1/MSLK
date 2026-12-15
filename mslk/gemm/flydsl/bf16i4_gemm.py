@@ -231,7 +231,7 @@ def _shape_error(
             f"N = {n} and K = {k} must be multiples of {INT4_MFMA_ROWS_PER_BLOCK} "
             f"and {INT4_MFMA_K_GRANULE}, the reordered layout's blocks"
         )
-    if group_size % INT4_MFMA_K_GRANULE:
+    if group_size <= 0 or group_size % INT4_MFMA_K_GRANULE:
         return f"the group size {group_size} is not a multiple of {INT4_MFMA_K_GRANULE}"
     if scale_dtype not in SCALE_DTYPES:
         return f"the scale dtype {scale_dtype} is not one of {list(SCALE_DTYPES)}"
