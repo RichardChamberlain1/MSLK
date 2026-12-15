@@ -2228,6 +2228,8 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
                 ((37, 6784), 13320, (64, 128), (torch.float32, torch.bfloat16)),
                 ((17, 1024), 1000, (64, 128), (torch.float32,)),
                 ((300, 7168), 2048, (128,), (torch.float32, torch.bfloat16)),
+                # The large-M config with a last N tile partly past N.
+                ((300, 7168), 1000, (64, 128), (torch.float32,)),
                 ((1, 4096), 4096, (64,), (torch.float32,)),
                 # One window, and N smaller than one tile.
                 ((3, 128), 8, (64, 128), (torch.float32,)),

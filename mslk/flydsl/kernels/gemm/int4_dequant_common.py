@@ -292,7 +292,8 @@ def make_reordered_group_param_loader(
             for half in range_constexpr(loaded_halves):
                 half_first_k = window_first_k + fx.Index(half * K_PER_HALF_WINDOW)
                 group = half_first_k // fx.Index(group_size)
-                per_half.append(load_raw(group * n_in + columns[ni]))
+                scale_index = group * n_in + columns[ni]
+                per_half.append(load_raw(scale_index))
             if not half_window and loaded_halves == 1:
                 per_half.append(per_half[0])
             raw_params.append(per_half)
@@ -358,8 +359,9 @@ def make_permuted_plain_group_param_loader(
     def load_group_params_raw(window):
         lane_first_k = fx.Index(window) * fx.Index(K_PER_WINDOW) + lane_half_first_k
         group = lane_first_k // fx.Index(group_size)
+        group_row_start = group * n_in
         return [
-            load_raw(group * n_in + columns[ni]) for ni in range_constexpr(num_acc_n)
+            load_raw(group_row_start + columns[ni]) for ni in range_constexpr(num_acc_n)
         ]
 
     def to_group_params(raw_params):

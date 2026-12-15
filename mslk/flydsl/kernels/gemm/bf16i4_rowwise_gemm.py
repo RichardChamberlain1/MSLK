@@ -395,11 +395,11 @@ def compile_bf16i4_rowwise_gemm(
         n_in = fx.Index(n)
 
         tx = gpu.thread_id("x")
-        by = gpu.block_id("x")  # N tile
-        bx = gpu.block_id("y")  # M tile
+        n_tile_index = gpu.block_id("x")
+        m_tile_index = gpu.block_id("y")
         batch = gpu.block_id("z")
-        by_n = by * fx.Index(tile_n)
-        bx_m = bx * fx.Index(tile_m)
+        by_n = n_tile_index * fx.Index(tile_n)
+        bx_m = m_tile_index * fx.Index(tile_m)
 
         layout_wave_lane = fx.make_layout((num_waves, 64), stride=(64, 1))
         coord_wave_lane = fx.idx2crd(fx.Int32(tx), layout_wave_lane)

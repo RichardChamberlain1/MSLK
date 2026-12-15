@@ -43,8 +43,8 @@ N_MULTIPLE = 8
 # per-tile descriptor bound is checked against it, so whether a call is
 # accepted does not depend on the config autotune picks.
 MAX_TILE_EDGE = 256
-# A buffer load at this byte offset or beyond reads zero: the kernel gives
-# masked-off loads this offset, so no real offset may reach it.
+# A buffer store at this byte offset or beyond is dropped: the kernel's
+# epilogue gives masked-off stores this offset, so no real offset may reach it.
 OUT_OF_RANGE = 0x7FFFFFFF
 
 BF16_BYTES = 2
