@@ -2104,9 +2104,386 @@ class BF16Int4TritonROCmTests(unittest.TestCase):
         w_scale = w_scale.contiguous().to(device=self.device)
         w_zp = w_zp.contiguous().to(device=self.device)
 
+        if _bf16i4_flydsl_serves(x, wq, w_scale, w_zp):
+            self.skipTest("served by FlyDSL; see BF16Int4FlyDSLPlainTest")
         y_op = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
         y_direct = self.matmul_rowwise(x, wq, w_scale, w_zp)
         torch.testing.assert_close(y_op, y_direct, atol=0.0, rtol=0.0)
+
+
+def _bf16i4_plain_module():
+    """The FlyDSL BF16 x INT4 module, or None where it is not available."""
+    if not (torch.version.hip and is_flydsl_version_at_least()):
+        return None
+    try:
+        import mslk.gemm.flydsl.bf16i4_rowwise_gemm as module
+    except ImportError:
+        return None
+    return module
+
+
+def _bf16i4_flydsl_serves(x, wq, w_scale, w_zp) -> bool:
+    """Whether torch.ops.mslk.bf16i4bf16_rowwise routes this call to FlyDSL."""
+    module = _bf16i4_plain_module()
+    return (
+        module is not None
+        and module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp) is None
+    )
+
+
+@skipUnlessRocm()
+@skipUnlessGfxArch("gfx942", "gfx950")
+@unittest.skipUnless(
+    is_flydsl_version_at_least(),
+    f"requires FlyDSL >= {MIN_FLYDSL_VERSION}, found {flydsl_version()}",
+)
+class BF16Int4FlyDSLPlainTest(unittest.TestCase):
+    """bf16i4bf16_rowwise on plain [N, K / 2] weights through the FlyDSL kernel,
+    and its routing: calls the check rejects go to Triton unchanged.
+
+    Results are compared against x @ dequant(wq).T with the weights rounded to
+    bf16 as the kernel rounds them (to nearest on gfx950, towards zero on
+    gfx942), at PyTorch's bf16 default rtol with an absolute floor.
+    """
+
+    DEQUANTISED_ATOL = 1.0e-2
+    DEQUANTISED_RTOL = 1.6e-2
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise
+
+        cls.device = torch.device("cuda")
+        cls.arch = torch.cuda.get_device_properties(cls.device).gcnArchName.split(":")[
+            0
+        ]
+        cls.module = _bf16i4_plain_module()
+        cls.matmul_triton = staticmethod(matmul_bf16i4_rowwise)
+
+    def _operands(
+        self,
+        x_shape: tuple[int, ...],
+        N: int,
+        group_size: int,
+        scale_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """x and the packed INT4 weights, scales and zeros of a random w."""
+        K = x_shape[-1]
+        x = torch.randn(*x_shape, dtype=torch.bfloat16, device=self.device) * 0.1
+        w = torch.randn(N, K, dtype=torch.bfloat16, device=self.device) * 0.01
+        wq, w_scale, w_zp = int4_row_quantize(w, group_size)
+        wq = pack_int4(wq).contiguous()
+        w_scale = w_scale.to(dtype=scale_dtype).contiguous()
+        w_zp = w_zp.to(dtype=scale_dtype).contiguous()
+        return x, wq, w_scale, w_zp
+
+    def _dequantised_weight(
+        self, wq: torch.Tensor, w_scale: torch.Tensor, w_zp: torch.Tensor
+    ) -> torch.Tensor:
+        """[N, K] weights as the kernel feeds them to the MFMA: rounded to bf16
+        as this arch rounds them, held in fp32."""
+        return self._round_to_bf16_as_kernel(
+            self._dequantised_weight_fp32(wq, w_scale, w_zp)
+        )
+
+    def _round_to_bf16_as_kernel(self, w_fp32: torch.Tensor) -> torch.Tensor:
+        """To nearest on gfx950; on gfx942 the upper 16 bits, towards zero."""
+        if self.arch == "gfx950":
+            return w_fp32.to(torch.bfloat16).float()
+        upper_16_bits = w_fp32.view(torch.int32) & ~0xFFFF
+        return upper_16_bits.view(torch.float32)
+
+    def _dequantised_weight_fp32(
+        self, wq: torch.Tensor, w_scale: torch.Tensor, w_zp: torch.Tensor
+    ) -> torch.Tensor:
+        """[N, K] fp32 weights q * s + z, before the round to bf16."""
+        N, packed_k = wq.shape
+        K = 2 * packed_k
+        group_size = K // w_scale.shape[0]
+        packed_bytes = wq.view(torch.uint8).to(torch.int32)
+        low_nibbles = packed_bytes & 0xF
+        high_nibbles = packed_bytes >> 4
+        nibbles = torch.stack((low_nibbles, high_nibbles), dim=-1).reshape(N, K)
+        signed_q = ((nibbles ^ 8) - 8).float()
+        group_of_k = torch.arange(K, device=wq.device) // group_size
+        scale_per_k = w_scale.float()[group_of_k].T
+        zero_per_k = w_zp.float()[group_of_k].T
+        return signed_q * scale_per_k + zero_per_k
+
+    def _assert_matches_dequantised(
+        self,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_zp: torch.Tensor,
+    ) -> None:
+        K = x.shape[-1]
+        N = wq.shape[0]
+        w = self._dequantised_weight(wq, w_scale, w_zp)
+        y_ref = (x.reshape(-1, K).float() @ w.T).reshape(*x.shape[:-1], N)
+        self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertEqual(y.shape, y_ref.shape)
+        torch.testing.assert_close(
+            y.float(), y_ref, atol=self.DEQUANTISED_ATOL, rtol=self.DEQUANTISED_RTOL
+        )
+
+    @parameterized.expand(
+        [
+            (x_shape, N, group_size, scale_dtype)
+            for x_shape, N, group_sizes, scale_dtypes in [
+                # Decode and prefill M at N 13312, K 6656 and 16384.
+                ((1, 6656), 13312, (64, 128), (torch.float32,)),
+                ((16, 16384), 13312, (64, 128), (torch.float32,)),
+                ((2048, 6656), 13312, (128,), (torch.float32,)),
+                # Ends mid-tile in M and N, with an odd number of windows.
+                ((37, 6784), 13320, (64, 128), (torch.float32, torch.bfloat16)),
+                ((17, 1024), 1000, (64, 128), (torch.float32,)),
+                ((300, 7168), 2048, (128,), (torch.float32, torch.bfloat16)),
+                # The large-M config with a last N tile partly past N.
+                ((300, 7168), 1000, (64, 128), (torch.float32,)),
+                ((1, 4096), 4096, (64,), (torch.float32,)),
+                # One window, and N smaller than one tile.
+                ((3, 128), 8, (64, 128), (torch.float32,)),
+                # Leading dims are flattened into M.
+                ((2, 37, 1024), 1040, (128,), (torch.float32,)),
+            ]
+            for group_size in group_sizes
+            for scale_dtype in scale_dtypes
+        ]
+    )
+    def test_rowwise_matches_dequantised_reference(
+        self,
+        x_shape: tuple[int, ...],
+        N: int,
+        group_size: int,
+        scale_dtype: torch.dtype,
+    ) -> None:
+        x, wq, w_scale, w_zp = self._operands(x_shape, N, group_size, scale_dtype)
+        self.assertIsNone(
+            self.module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp),
+            "the check rejects a shape the FlyDSL kernel is meant to take",
+        )
+        # The kernel itself, then the op, which must route this call to it.
+        y_kernel = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        self._assert_matches_dequantised(y_kernel, x, wq, w_scale, w_zp)
+        y_op = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        torch.testing.assert_close(y_op, y_kernel, atol=0.0, rtol=0.0)
+
+    def test_rowwise_rounds_weights_as_documented(self) -> None:
+        """Row m of a one-hot x picks weight k = m, so each output is one bf16
+        weight, exact. bf16 scales and zeros make q * s exact in fp32, so the
+        reference's q * s + z rounds once, as the kernel's fma does."""
+        M, N, K = 16, 64, 128
+        _, wq, w_scale, w_zp = self._operands((M, K), N, 64, torch.bfloat16)
+        x = torch.eye(M, K, dtype=torch.bfloat16, device=self.device)
+        y = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+
+        picked_weights = self._dequantised_weight_fp32(wq, w_scale, w_zp)[:, :M].T
+        to_nearest = picked_weights.to(torch.bfloat16)
+        towards_zero = (picked_weights.view(torch.int32) & ~0xFFFF).view(torch.float32)
+        self.assertFalse(
+            torch.equal(to_nearest.float(), towards_zero),
+            "no weight rounds differently, so the test cannot tell the modes apart",
+        )
+        expected = self._round_to_bf16_as_kernel(picked_weights)
+        torch.testing.assert_close(y.float(), expected, atol=0.0, rtol=0.0)
+
+    @parameterized.expand(
+        [
+            # NaNs with payload in both halves of the fp32: a rounding add
+            # would carry these into the sign or wrap them to zero.
+            ("scale", -1),  # 0xFFFFFFFF
+            ("zero", 0x7FFFFFFF),
+        ]
+    )
+    def test_rowwise_nan_parameter_gives_nan(
+        self, parameter: str, nan_bits: int
+    ) -> None:
+        x, wq, w_scale, w_zp = self._operands((16, 128), 64, 64)
+        nan_target = w_scale if parameter == "scale" else w_zp
+        nan_target.view(torch.int32)[0, 0] = nan_bits
+        y = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        self.assertTrue(torch.isnan(y[:, 0]).all(), "column 0 should be NaN")
+        self.assertTrue(torch.isfinite(y[:, 1:]).all())
+
+    @parameterized.expand([(K,) for K in (1088, 64, 192, 320)])
+    def test_rowwise_k_not_whole_windows_goes_to_triton(self, K: int) -> None:
+        """The K of the existing BF16 x INT4 tests that are not multiples of 128."""
+        x, wq, w_scale, w_zp = self._operands((17, K), 1024, 64)
+        error = self.module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp)
+        self.assertIsNotNone(error)
+        self.assertIn("multiple of 128", error)
+        y_op = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        y_triton = self.matmul_triton(x, wq, w_scale, w_zp)
+        torch.testing.assert_close(y_op, y_triton, atol=0.0, rtol=0.0)
+
+    @parameterized.expand([(0, 256, 1024), (16, 0, 1024), (16, 256, 0)])
+    def test_rowwise_empty_shapes(self, M: int, N: int, K: int) -> None:
+        group_size = 128
+        x = torch.randn(M, K, dtype=torch.bfloat16, device=self.device)
+        wq = torch.zeros(N, K // 2, dtype=torch.int8, device=self.device)
+        w_scale = torch.ones(K // group_size, N, device=self.device)
+        w_zp = torch.zeros(K // group_size, N, device=self.device)
+        self.assertIsNone(self.module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp))
+        y = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        self.assertEqual(y.shape, (M, N))
+        self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertTrue(torch.all(y == 0))
+
+    def test_rowwise_output_matches_fake(self) -> None:
+        x, wq, w_scale, w_zp = self._operands((2, 5, 1024), 1040, 128)
+        y = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        on_meta = [t.to("meta") for t in (x, wq, w_scale, w_zp)]
+        y_fake = torch.ops.mslk.bf16i4bf16_rowwise(*on_meta)
+        self.assertEqual(y_fake.shape, y.shape)
+        self.assertEqual(y_fake.dtype, y.dtype)
+
+    def test_rowwise_graph_capture(self) -> None:
+        x, wq, w_scale, w_zp = self._operands((16, 6656), 13312, 128)
+        # Compile outside the capture: compiling launches nothing on the stream.
+        torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y_graph = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        x.copy_(torch.randn_like(x) * 0.1)
+        y_eager = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        graph.replay()
+        torch.testing.assert_close(y_graph, y_eager, atol=0.0, rtol=0.0)
+
+    def test_rowwise_weight_past_2gib(self) -> None:
+        """N * K / 2 >= 2^31 bytes: Triton's int32 offsets cannot address it;
+        the kernel's per-tile 64-bit bases can. Checked on the first and last
+        64 columns, the last lying past 2^31 bytes into the weight."""
+        M, N, K, group_size = 1, 66560, 65536, 128
+        self.assertGreaterEqual(N * K // 2, 2**31)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device=self.device) * 0.1
+        wq = torch.randint(-128, 128, (N, K // 2), dtype=torch.int8, device=self.device)
+        w_scale = torch.rand(K // group_size, N, device=self.device) * 1e-3
+        w_zp = torch.randn(K // group_size, N, device=self.device) * 1e-3
+        self.assertIsNone(self.module.bf16i4bf16_rowwise_error(x, wq, w_scale, w_zp))
+        y = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        for columns in (slice(0, 64), slice(N - 64, N)):
+            self._assert_matches_dequantised(
+                y[:, columns],
+                x,
+                wq[columns].contiguous(),
+                w_scale[:, columns].contiguous(),
+                w_zp[:, columns].contiguous(),
+            )
+
+    def _batched_operands(
+        self,
+        B: int,
+        M: int,
+        N: int,
+        K: int,
+        group_size: int,
+        scale_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """x [B, M, K], wq [B, N, K / 2], and the flat [B * K / g, N] scale and zero."""
+        entries = [self._operands((M, K), N, group_size, scale_dtype) for _ in range(B)]
+        x = torch.stack([e[0] for e in entries]).contiguous()
+        wq = torch.stack([e[1] for e in entries]).contiguous()
+        w_scale = torch.cat([e[2] for e in entries]).contiguous()
+        w_zp = torch.cat([e[3] for e in entries]).contiguous()
+        return x, wq, w_scale, w_zp
+
+    def _assert_batch_entry_matches(self, y, x, wq, w_scale, w_zp, b: int) -> None:
+        groups = w_scale.shape[0] // x.shape[0]
+        rows = slice(b * groups, (b + 1) * groups)
+        self._assert_matches_dequantised(y[b], x[b], wq[b], w_scale[rows], w_zp[rows])
+
+    @parameterized.expand(
+        [
+            (1, 16, 1024, 1024, 128, torch.float32),
+            (2, 300, 2048, 7168, 128, torch.bfloat16),
+            (4, 37, 1040, 1024, 64, torch.float32),
+            (8, 1, 13312, 6656, 128, torch.float32),
+            (8, 16, 1000, 6784, 64, torch.float32),
+        ]
+    )
+    def test_batched_matches_dequantised_reference(
+        self,
+        B: int,
+        M: int,
+        N: int,
+        K: int,
+        group_size: int,
+        scale_dtype: torch.dtype,
+    ) -> None:
+        x, wq, w_scale, w_zp = self._batched_operands(
+            B, M, N, K, group_size, scale_dtype
+        )
+        self.assertIsNone(
+            self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
+        )
+        # The kernel itself, then the op, which must route this call to it.
+        y = self.module.matmul_bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        self.assertEqual(y.shape, (B, M, N))
+        for b in range(B):
+            self._assert_batch_entry_matches(y, x, wq, w_scale, w_zp, b)
+        y_op = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        torch.testing.assert_close(y_op, y, atol=0.0, rtol=0.0)
+
+    def test_batched_k_not_whole_windows_goes_to_triton(self) -> None:
+        from mslk.gemm.triton.int4_gemm import matmul_bf16i4_rowwise_batched
+
+        x, wq, w_scale, w_zp = self._batched_operands(2, 17, 1024, 192, 64)
+        self.assertIsNotNone(
+            self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
+        )
+        y_op = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        y_triton = matmul_bf16i4_rowwise_batched(x, wq, w_scale, w_zp)
+        torch.testing.assert_close(y_op, y_triton, atol=0.0, rtol=0.0)
+
+    def test_batched_empty_batch(self) -> None:
+        x = torch.empty(0, 16, 1024, dtype=torch.bfloat16, device=self.device)
+        wq = torch.empty(0, 256, 512, dtype=torch.int8, device=self.device)
+        w_scale = torch.empty(0, 256, device=self.device)
+        y = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_scale)
+        self.assertEqual(y.shape, (0, 16, 256))
+
+    def test_batched_graph_capture(self) -> None:
+        x, wq, w_scale, w_zp = self._batched_operands(4, 16, 2048, 1024, 128)
+        torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y_graph = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        x.copy_(torch.randn_like(x) * 0.1)
+        y_eager = torch.ops.mslk.bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        graph.replay()
+        torch.testing.assert_close(y_graph, y_eager, atol=0.0, rtol=0.0)
+
+    def test_batched_scale_past_2gib(self) -> None:
+        """The flat scale passes 2^31 bytes in total but each entry's stays
+        below: scale and zero are based per entry, so the last entry's scales
+        do not land past the masked-off offset. Each entry's weight is 2 GiB.
+        Checked on the last entry's first and last 64 columns."""
+        B, M, N, K, group_size = 9, 1, 65536, 65536, 64
+        groups = K // group_size
+        self.assertGreaterEqual(B * groups * N * 4, 2**31)
+        self.assertLess(groups * N * 4, 2**31)
+        x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device) * 0.1
+        wq = torch.randint(
+            -128, 128, (B, N, K // 2), dtype=torch.int8, device=self.device
+        )
+        w_scale = torch.rand(B * groups, N, device=self.device) * 1e-3
+        w_zp = torch.randn(B * groups, N, device=self.device) * 1e-3
+        self.assertIsNone(
+            self.module.bf16i4bf16_rowwise_batched_error(x, wq, w_scale, w_zp)
+        )
+        y = self.module.matmul_bf16i4bf16_rowwise_batched(x, wq, w_scale, w_zp)
+        last = B - 1
+        rows = slice(last * groups, B * groups)
+        for columns in (slice(0, 64), slice(N - 64, N)):
+            self._assert_matches_dequantised(
+                y[last][:, columns],
+                x[last],
+                wq[last][columns].contiguous(),
+                w_scale[rows, columns].contiguous(),
+                w_zp[rows, columns].contiguous(),
+            )
 
 
 @skipUnlessRocm()

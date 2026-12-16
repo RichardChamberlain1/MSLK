@@ -417,6 +417,37 @@ if torch.version.hip is not None:
                     else _rowwise_rocm(_module, _op)
                 )
 
+    # The BF16 x INT4 ops on plain weights: the FlyDSL kernel takes every call
+    # its check accepts, and Triton, called with the op's own arguments, takes
+    # the rest (and every call when FlyDSL is not opted into). The FlyDSL
+    # module raises with the same check, so the two accept the same calls.
+    def _bf16i4_plain_routed(
+        op: str, triton_fn: Callable[..., torch.Tensor]
+    ) -> Callable[..., torch.Tensor]:
+        def _impl(X: torch.Tensor, *args: torch.Tensor) -> torch.Tensor:
+            with torch.cuda.device(X.get_device()):
+                mod = _flydsl_gemm_module("bf16i4_rowwise_gemm")
+                if mod is not None and getattr(mod, f"{op}_error")(X, *args) is None:
+                    return getattr(mod, f"matmul_{op}")(X, *args)
+                return triton_fn(X, *args)
+
+        return _impl
+
+    for _op, _triton_fn in (
+        ("bf16i4bf16_rowwise", _int4_gemm.matmul_bf16i4_rowwise),
+        ("bf16i4bf16_rowwise_batched", _int4_gemm.matmul_bf16i4_rowwise_batched),
+    ):
+        if (
+            hasattr(torch.ops, "mslk")
+            and hasattr(torch.ops.mslk, _op)
+            and not torch._C._dispatch_has_kernel_for_dispatch_key(
+                f"mslk::{_op}", "CUDA"
+            )
+        ):
+            torch.library.impl(f"mslk::{_op}", "CUDA")(
+                _bf16i4_plain_routed(_op, _triton_fn)
+            )
+
     if hasattr(torch.ops, "mslk") and hasattr(torch.ops.mslk, "f8f8bf16_blockwise"):
 
         @functools.lru_cache(maxsize=1)
