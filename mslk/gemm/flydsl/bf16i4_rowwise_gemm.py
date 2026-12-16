@@ -51,16 +51,15 @@ BF16_BYTES = 2
 SCALE_DTYPES = (torch.float32, torch.bfloat16)
 SCALE_DTYPE_NAMES = {torch.float32: "f32", torch.bfloat16: "bf16"}
 
-# Configs used when autotuning is off, one per M range, on both architectures:
-# no single config came within 1.9x of the per-shape best at both decode and
-# M 2048, while these three came within 1.02x, 1.02x and 1.11x of it in their
-# ranges. A row tile taller than M only adds padded MFMA work to each
-# workgroup's walk along K, which sets the time when N gives few workgroups.
+# Configs used when autotuning is off, one per M range, on both architectures.
+# In a sweep of the autotune candidates no single config was close to the best
+# at both decode and large M, while each of these was close within its range.
+# A row tile taller than M only adds padded MFMA work to each workgroup's walk
+# along K, which sets the time when N gives few workgroups.
 # Calls with next_pow2(M) up to DECODE_M_MAX_BUCKET take the decode config,
-# up to SMALL_M_MAX_BUCKET the small-M config. On gfx950 at K 6656 the decode
-# config was faster than the small-M one at M 32 (N 4096 and 13312), and at
-# N 13312 the small-M config was faster up to M 128 and the large-M one from
-# M 256 (K 6656 and 16384).
+# up to SMALL_M_MAX_BUCKET the small-M config, and the large-M config above.
+# The two boundaries are where the faster config changed in paired runs on
+# gfx950; gfx942 uses the same boundaries.
 DECODE_M_MAX_BUCKET = 32
 DECODE_TILE = {
     "tile_m": 16,
