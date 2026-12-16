@@ -48,10 +48,10 @@ SUPPORTED_ARCHS = ("gfx942", "gfx950")
 SCALE_DTYPES = {torch.bfloat16: "bf16", torch.float32: "f32"}
 
 # Untuned tiles, measured on gfx950 at N = 13312, K 6656 and 16384.
-# Decode (M <= 128) has too few output tiles for 256 CUs, so its default takes
-# more, narrower workgroups: tile_n 64 and half the rows of next_pow2(M). That
-# tile with tile_k 128 was the fastest of 21 variants at every measured M, and
-# the autotuner's choice as well.
+# Decode (M <= 128) has too few output tiles to fill the GPU, so its default
+# takes more, narrower workgroups: tile_n 64 and half the rows of next_pow2(M).
+# That tile with tile_k 128 was the fastest variant of a sweep at every
+# measured M, and the autotuner's choice as well.
 DECODE_MAX_M = 128
 DECODE_TILE_N = 64
 DECODE_TILE_K = 128
@@ -62,7 +62,7 @@ LARGE_M_TILE_K = 64
 
 # Where an unrolled K loop has been measured to beat a rolled one: tile_m 256,
 # tile_k 64, M from this value up, per architecture. On gfx950 unrolled ran
-# 16-25% faster from M = 2048 at K = 2048 and 16384 and slower below; at
+# faster from M = 2048 at K = 2048 and 16384 and slower below; at
 # K = 8192 rolled won at every M, which autotune finds per shape. On gfx942
 # rolled was faster or level everywhere, so it has no entry.
 UNROLLED_K_LOOP_MIN_M = {"gfx950": 2048}

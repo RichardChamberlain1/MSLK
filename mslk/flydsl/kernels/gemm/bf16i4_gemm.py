@@ -22,7 +22,8 @@ with q the signed INT4 value, (nibble XOR 8) - 8.
 Tensors:
   - A: [M_total, K] bf16, the rows of every group, packed or in per-group slabs.
   - B: [num_groups, B_bytes] uint8, each group's weights in the reordered layout,
-    B_bytes = n_padded * K / 2 with N padded to 16.
+    B_bytes = n_padded * K / 2, N rounded up to 16. The ops pass only
+    N % 16 == 0, which the reordered layout requires, so there n_padded = N.
   - scale, zero: [num_groups, K / group_size, N], f32 or bf16 (``scale_dtype``).
   - m_sizes: [num_groups] int64 row counts for the "sizes" layout; unread for
     "batched".
@@ -125,7 +126,8 @@ def compile_bf16i4_gemm(
             GEMM; waves_n * 16 divides tile_n.
         waves_per_eu: minimum waves per EU asked of the register allocator.
         layout: "batched" or "sizes"; see the module docstring.
-        n_padding: mask the store past N, so N need only be a multiple of 8.
+        n_padding: mask the store past N, for N not a multiple of tile_n. With
+            it the kernel needs N only to be a multiple of 8.
         roll_k: emit the K loop once as a loop over windows rather than unrolled
             over every window. The unrolled form folds each window's index into
             its addresses; the rolled one holds the IR and the compile time
