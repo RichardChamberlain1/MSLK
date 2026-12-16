@@ -2659,8 +2659,14 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(
                     self.unrolled_k_loop_measured_faster(
-                        m_bucket, n, num_groups, arch, compute_units,
-                        256, tile_n, tile_k,
+                        m_bucket,
+                        n,
+                        num_groups,
+                        arch,
+                        compute_units,
+                        256,
+                        tile_n,
+                        tile_k,
                     ),
                     unrolled,
                 )
