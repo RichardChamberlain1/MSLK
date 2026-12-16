@@ -398,8 +398,8 @@ def compile_bf16i4_rowwise_gemm(
         n_tile_index = gpu.block_id("x")
         m_tile_index = gpu.block_id("y")
         batch = gpu.block_id("z")
-        by_n = n_tile_index * fx.Index(tile_n)
-        bx_m = m_tile_index * fx.Index(tile_m)
+        n_tile_start = n_tile_index * fx.Index(tile_n)
+        m_tile_start = m_tile_index * fx.Index(tile_m)
 
         layout_wave_lane = fx.make_layout((num_waves, 64), stride=(64, 1))
         coord_wave_lane = fx.idx2crd(fx.Int32(tx), layout_wave_lane)
@@ -431,10 +431,10 @@ def compile_bf16i4_rowwise_gemm(
         # offset only ever spans one tile; the bases are index (64-bit) values,
         # which is what lets X and W pass 2^31 bytes. A masked or out-of-range
         # load past the rows the tile owns reads zero.
-        rows_x = clamp(m_in - bx_m, tile_m)
-        rows_w = clamp(n_in - by_n, tile_n)
-        row_x0 = batch * m_in + bx_m
-        row_w0 = batch * n_in + by_n
+        rows_x = clamp(m_in - m_tile_start, tile_m)
+        rows_w = clamp(n_in - n_tile_start, tile_n)
+        row_x0 = batch * m_in + m_tile_start
+        row_w0 = batch * n_in + n_tile_start
         rows_x_i32 = arith.index_cast(T.i32, rows_x)
 
         def tile_resource(arg, row_bytes, rows, first_row):
@@ -516,7 +516,7 @@ def compile_bf16i4_rowwise_gemm(
             scale_dtype=scale_dtype,
             group_size=group_size,
             n_in=n_in,
-            by_n=by_n,
+            by_n=n_tile_start,
             n_tile_base=n_tile_base,
             lane_mod_16=lane_mod_16,
             lane_div_16=lane_div_16,
@@ -625,7 +625,7 @@ def compile_bf16i4_rowwise_gemm(
             lane_div_16=lane_div_16,
             lane_mod_16=lane_mod_16,
             bx_m=fx.Index(0),
-            by_n=by_n,
+            by_n=n_tile_start,
             n_tile_base=n_tile_base,
             lds_out=lds_out,
             frag_elem_type=out_mlir(),
