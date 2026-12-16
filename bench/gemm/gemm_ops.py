@@ -2194,6 +2194,44 @@ class TritonBF16Int4Shuffled(TritonBF16Int4Rowwise):
     pass
 
 
+class _BF16Int4FlyDSLMixin:
+    """ROCm FlyDSL serving of a _shuffled op: same preprocess and compute as the
+    CUTLASS class, since quantize_int4_preshuffle reorders on ROCm."""
+
+    @property
+    def supported_accelerators(self) -> set[Accelerator]:
+        return {Accelerator.AMD_GFX942, Accelerator.AMD_GFX950}
+
+    @property
+    def supported(self) -> bool:
+        if not super().supported:
+            return False
+        return is_flydsl_available()
+
+    @property
+    def input_bytes_per_element(self) -> float:
+        return 2.0
+
+
+@register_gemm_op
+class BF16Int4ShuffledFlyDSL(_BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwisePreshuffle):
+    """torch.ops.mslk.bf16i4bf16_shuffled on ROCm, served by FlyDSL."""
+
+
+@register_gemm_op
+class BF16Int4ShuffledBatchedFlyDSL(
+    _BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwiseBatchedPreshuffle
+):
+    """torch.ops.mslk.bf16i4bf16_shuffled_batched on ROCm, served by FlyDSL."""
+
+
+@register_gemm_op
+class BF16Int4ShuffledGroupedFlyDSL(
+    _BF16Int4FlyDSLMixin, CutlassBF16Int4GroupwiseGroupedPreshuffle
+):
+    """torch.ops.mslk.bf16i4bf16_shuffled_grouped on ROCm, served by FlyDSL."""
+
+
 @register_gemm_op
 class TritonBF16Int4GroupedShuffled(GemmOpBase):
     """ROCm Triton BF16xINT4 grouped shuffled GEMM."""

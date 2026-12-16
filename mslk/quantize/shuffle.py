@@ -8,7 +8,7 @@
 
 # Helper functions for using MSLK quantized operators.
 
-from typing import Tuple
+from typing import NamedTuple, Tuple
 
 import torch
 from mslk.quantize.triton.fp8_quantize import quantize_fp8_row
@@ -122,7 +122,9 @@ def quantize_int4_preshuffle(
         dtype (torch.dtype): Type of corresponding activations. Must be fp8 or bf16.
         use_zp (bool): If true, uses zero points during weight quantization. Only relevant for bf16 currently.
     Returns:
-        wq (Tensor): [N, K // 2] Quantized int4 weight tensor packed into int8 elements.
+        wq (Tensor): [N, K // 2] Quantized int4 weight tensor packed into int8 elements, in
+        the order torch.ops.mslk.preshuffle_i4 leaves it. On ROCm with dtype="bf16" that is
+        the layout of the FlyDSL bf16i4_gemm kernel, which needs N % 16 == 0 and K % 64 == 0.
         scales (Tuple[Tensor]): Scale tensors for the specified activation type. When FP8 is used,
         scales is a tuple of row_scale ([N]) and group_scale ([K / group_size, 8, N]). When BF16 is
         used, scales is a tuple of group_scale([K / group_size, N]) and group_zero ([K / group_size, N])
@@ -244,3 +246,126 @@ def preshuffle_b_mfma(src: torch.Tensor) -> torch.Tensor:
     n0, nlane, k0, klane, kpack = range(ndim - 5, ndim)
     dst = src.permute(*lead_axes, n0, k0, klane, nlane, kpack).contiguous()
     return dst.reshape(*lead, N, K)
+
+
+# INT4 weights for the FlyDSL BF16 x INT4 GEMM (bf16i4_gemm).
+#
+# A plain weight is ``int8 [N, K/2]``, k even in the low nibble of each byte. The
+# kernel reads it reordered so that each lane of a wave finds the weights of one
+# MFMA operand in one contiguous 16-byte run: one ``buffer_load_dwordx4`` per
+# lane per 128-k window instead of four 4-byte loads.
+#
+# The reordered weight keeps the plain shape, ``int8 [N, K/2]``, as CUDA's
+# preshuffle_i4 and preshuffle_b_mfma do; only the byte order inside each block
+# of 16 rows changes. Each 16-row block (``8K`` bytes) holds blocks of one 128-k
+# window each (1 KiB), or the last 64 k when K is an odd multiple of 64 (512 B).
+# Inside a block, with ``n = 16 * row_block + row`` and
+# ``k = 128 * window + 32 * dword + 8 * lane_group + 4 * nibble + byte``:
+#
+# * lane ``16 * lane_group + row`` owns bytes ``[bytes_per_lane * lane, ...)``,
+#   where ``bytes_per_lane`` is 16 in a full block and 8 in a half block;
+# * its dword ``dword`` holds k ``32 * dword + 8 * lane_group`` to ``+ 7``, the
+#   bf16 MFMA operand order on gfx950 and gfx942 alike;
+# * inside that dword, byte ``byte`` holds ``k + byte`` in its low nibble and
+#   ``k + 4 + byte`` in its high nibble, the order ``unpack_b_w4a16`` unpacks
+#   into consecutive k without an interleave.
+#
+# So the layout needs N to be a multiple of 16 and K a multiple of 64. None of
+# this imports FlyDSL, so producers run it in any process.
+
+INT4_MFMA_ROWS_PER_BLOCK = 16
+INT4_MFMA_K_PER_WINDOW = 128
+INT4_MFMA_BYTES_PER_FULL_BLOCK = 1024
+_INT4_MFMA_LANE_GROUPS = 4
+_INT4_MFMA_K_PER_DWORD = 8
+# A weight window is 128 k and the last may be a half window.
+INT4_MFMA_K_GRANULE = 64
+
+
+class Int4MfmaLayout(NamedTuple):
+    """Shape facts of a reordered ``[N, K/2]`` weight."""
+
+    row_block_bytes: int
+    full_windows: int
+    has_half_window: bool
+
+
+def int4_mfma_layout(k: int) -> Int4MfmaLayout:
+    full_windows, k_remainder = divmod(k, INT4_MFMA_K_PER_WINDOW)
+    return Int4MfmaLayout(
+        row_block_bytes=INT4_MFMA_ROWS_PER_BLOCK * k // 2,
+        full_windows=full_windows,
+        has_half_window=k_remainder != 0,
+    )
+
+
+def preshuffle_int4_mfma(WQ: torch.Tensor) -> torch.Tensor:
+    """Reorder plain INT4 weights ``int8 [..., N, K/2]`` into the layout
+    bf16i4_gemm reads, returned as a new tensor of the same shape.
+
+    Leading dimensions are reordered slice by slice. N must be a multiple of 16
+    and K of 64: other shapes have no reordered form.
+    """
+    if WQ.dtype != torch.int8 or WQ.dim() < 2:
+        raise ValueError(
+            f"preshuffle_int4_mfma needs int8 [..., N, K/2], got {WQ.dtype} {list(WQ.shape)}"
+        )
+    n, k = WQ.shape[-2], 2 * WQ.shape[-1]
+    if n % INT4_MFMA_ROWS_PER_BLOCK or k % INT4_MFMA_K_GRANULE:
+        raise ValueError(
+            f"preshuffle_int4_mfma needs N % {INT4_MFMA_ROWS_PER_BLOCK} == 0 and "
+            f"K % {INT4_MFMA_K_GRANULE} == 0, got N={n}, K={k}"
+        )
+    if WQ.dim() > 2:
+        return torch.stack([preshuffle_int4_mfma(weight) for weight in WQ])
+    return _preshuffle_int4_mfma_2d(WQ)
+
+
+def _preshuffle_int4_mfma_2d(WQ: torch.Tensor) -> torch.Tensor:
+    n, k_bytes = WQ.shape
+    k = 2 * k_bytes
+    layout = int4_mfma_layout(k)
+
+    stored = WQ.contiguous().view(torch.uint8)
+    low_nibbles = stored & 0xF
+    high_nibbles = stored >> 4
+    nibbles = torch.stack((low_nibbles, high_nibbles), dim=-1).reshape(n, k)
+
+    k_in_full_windows = layout.full_windows * INT4_MFMA_K_PER_WINDOW
+    row_blocks = [
+        _pack_int4_mfma_blocks(nibbles[:, :k_in_full_windows], dwords_per_lane=4)
+    ]
+    if layout.has_half_window:
+        row_blocks.append(
+            _pack_int4_mfma_blocks(nibbles[:, k_in_full_windows:], dwords_per_lane=2)
+        )
+    # One row per 16-row block, [N/16, 8K]: the same bytes as [N, K/2].
+    return torch.cat(row_blocks, dim=1).view(torch.int8).view(n, k_bytes)
+
+
+def _pack_int4_mfma_blocks(nibbles: torch.Tensor, dwords_per_lane: int) -> torch.Tensor:
+    """Pack ``[N, windows * k_per_block]`` nibbles into blocks.
+
+    Returns ``[N / 16, windows * block_bytes]`` uint8, one row per 16-row block.
+    """
+    n = nibbles.shape[0]
+    k_per_block = dwords_per_lane * _INT4_MFMA_LANE_GROUPS * _INT4_MFMA_K_PER_DWORD
+    row_blocks = n // INT4_MFMA_ROWS_PER_BLOCK
+    windows = nibbles.shape[1] // k_per_block
+
+    # Split n and k into the coordinates named in the comment above.
+    by_coordinate = nibbles.view(
+        row_blocks,
+        INT4_MFMA_ROWS_PER_BLOCK,  # row
+        windows,
+        dwords_per_lane,  # dword
+        _INT4_MFMA_LANE_GROUPS,  # lane_group
+        2,  # nibble: k + byte (low) or k + 4 + byte (high)
+        4,  # byte
+    )
+    # Block order, then lane = 16 * lane_group + row, then the lane's bytes.
+    in_block_order = by_coordinate.permute(0, 2, 4, 1, 3, 6, 5)
+    low = in_block_order[..., 0]
+    high = in_block_order[..., 1]
+    packed = low | (high << 4)
+    return packed.reshape(row_blocks, -1)

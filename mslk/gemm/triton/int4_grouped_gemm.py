@@ -11,8 +11,8 @@ BF16 x INT4 grouped GEMM for ROCm/AMD GPUs.
 
 Delegates to the fused grouped kernel in int4_grouped_gemm_fused.py, which
 handles all G groups in a single launch with no device-to-host sync
-(CUDA-graph safe).  On ROCm, bf16i4bf16_shuffled_grouped routes through
-this path.
+(CUDA-graph safe).  It takes plain weights; bf16i4bf16_shuffled_grouped
+runs the same kernel on the reordered weight through int4_shuffled_gemm.py.
 
 Weight layout:
   WQ          : [G, N, K//2]        int8
@@ -50,20 +50,3 @@ def matmul_bf16i4_rowwise_grouped(
     return matmul_bf16i4_rowwise_grouped_fused(
         X, WQ, w_scale_group, w_zero_group, M_sizes
     )
-
-
-# Register as ROCm implementation of mslk::bf16i4bf16_shuffled_grouped.
-if torch.version.hip is not None and hasattr(torch.ops, "mslk"):
-    if hasattr(torch.ops.mslk, "bf16i4bf16_shuffled_grouped"):
-
-        @torch.library.impl("mslk::bf16i4bf16_shuffled_grouped", "CUDA")
-        def _bf16i4bf16_shuffled_grouped_rocm(
-            X: torch.Tensor,
-            WQ: torch.Tensor,
-            w_scale_group: torch.Tensor,
-            w_zero_group: torch.Tensor,
-            M_sizes: torch.Tensor,
-        ) -> torch.Tensor:
-            return matmul_bf16i4_rowwise_grouped(
-                X, WQ, w_scale_group, w_zero_group, M_sizes
-            )

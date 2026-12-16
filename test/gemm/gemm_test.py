@@ -7,12 +7,18 @@
 # pyre-ignore-all-errors[56]
 
 import contextlib
+import glob
 import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 from math import prod, sqrt
 from typing import Optional, Union
 
-import mslk.gemm  # noqa: F401
+import mslk.gemm
 import mslk.quantize  # noqa: F401
 import torch
 import triton  # noqa: F401
@@ -53,7 +59,12 @@ from mslk.testing.device import (
     skipUnlessGfxArch,
     skipUnlessRocm,
 )
-from mslk.utils.device import compute_capability_in, gfx_arch_in, supports_float8_fnuz
+from mslk.utils.device import (
+    compute_capability_in,
+    gfx_arch_in,
+    is_gfx950,
+    supports_float8_fnuz,
+)
 
 if torch.cuda.is_available():
     from mslk.gemm.flydsl.preshuffle_gemm import (
@@ -2087,9 +2098,9 @@ class BF16Int4TritonROCmTests(unittest.TestCase):
         group_size: int,
     ) -> None:
         """
-        Verifies that torch.ops.mslk.bf16i4bf16_rowwise dispatches to the
-        Triton kernel on ROCm (requires mslk C++ library and int4_gemm.py
-        both to be loaded).
+        Verifies that torch.ops.mslk.bf16i4bf16_rowwise is registered on ROCm
+        and returns the GEMM, checked against the reference.
+        test_rowwise_stays_on_triton pins which kernel serves it.
         """
         if not hasattr(torch.ops, "mslk") or not hasattr(
             torch.ops.mslk, "bf16i4bf16_rowwise"
@@ -2105,8 +2116,860 @@ class BF16Int4TritonROCmTests(unittest.TestCase):
         w_zp = w_zp.contiguous().to(device=self.device)
 
         y_op = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
-        y_direct = self.matmul_rowwise(x, wq, w_scale, w_zp)
-        torch.testing.assert_close(y_op, y_direct, atol=0.0, rtol=0.0)
+        y_ref = (x.float() @ w.float().T).to(torch.bfloat16)
+        self.assertEqual(y_op.dtype, torch.bfloat16)
+        torch.testing.assert_close(y_op, y_ref, atol=1.0e-1, rtol=8.0e-2)
+
+
+@skipUnlessRocm()
+@skipUnlessGfxArch("gfx942", "gfx950")
+@unittest.skipUnless(
+    is_flydsl_version_at_least(),
+    f"requires FlyDSL >= {MIN_FLYDSL_VERSION}, found {flydsl_version()}",
+)
+class BF16Int4FlyDSLROCmTests(unittest.TestCase):
+    """
+    Tests for the FlyDSL BF16xINT4 GEMM behind the three _shuffled ops on ROCm,
+    which take weights reordered by preshuffle_i4. preshuffle_i4 reorders in
+    place, so a test that keeps the plain weight as its reference passes it a
+    clone.
+
+    The accuracy cases compare against the unquantised x @ w.T at the tolerance
+    of the Triton tests above. The other cases compare against
+    x @ dequant(wq).T at a tight tolerance, with the weights rounded to bf16 as
+    the kernel rounds them (to nearest on gfx950, towards zero on gfx942).
+    """
+
+    # Against the unquantised weights: the Triton tests' tolerance.
+    QUANTISED_ATOL = 1.0e-1
+    QUANTISED_RTOL = 8.0e-2
+    # Against the dequantised weights: PyTorch's bf16 default rtol (about two
+    # bf16 spacings) with an absolute floor for outputs near zero.
+    DEQUANTISED_ATOL = 1.0e-2
+    DEQUANTISED_RTOL = 1.6e-2
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.device = "cuda"
+        from mslk.gemm.flydsl.bf16i4_gemm import (
+            _compute_units,
+            default_tile_config,
+            launch,
+            next_pow2,
+            SCALE_DTYPES,
+            shuffled_error,
+            unrolled_k_loop_measured_faster,
+        )
+        from mslk.quantize.shuffle import preshuffle_int4_mfma
+
+        cls.arch = "gfx950" if is_gfx950() else "gfx942"
+        cls.shuffled_error = staticmethod(shuffled_error)
+        cls.default_tile_config = staticmethod(default_tile_config)
+        cls.compute_units = _compute_units()
+        cls.unrolled_k_loop_measured_faster = staticmethod(
+            unrolled_k_loop_measured_faster
+        )
+        cls.launch = staticmethod(launch)
+        cls.next_pow2 = staticmethod(next_pow2)
+        cls.scale_dtypes = SCALE_DTYPES
+        cls.reorder_weight = staticmethod(preshuffle_int4_mfma)
+
+    def _kernel_runs(self, x, wq, w_scale, w_zp) -> bool:
+        return self.shuffled_error(x, wq, w_scale, w_zp) is None
+
+    def _make_operands(
+        self,
+        x_shape: tuple[int, ...],
+        N: int,
+        group_size: int,
+        scale_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """x, the unquantised w, and its packed INT4 weights, scales and zeros."""
+        K = x_shape[-1]
+        x = torch.randn(*x_shape, dtype=torch.bfloat16, device=self.device) * 0.1
+        w = torch.randn(N, K, dtype=torch.bfloat16, device=self.device) * 0.01
+        wq, w_scale, w_zp = int4_row_quantize(w, group_size)
+        wq = pack_int4(wq).contiguous().to(device=self.device)
+        w_scale = w_scale.to(dtype=scale_dtype, device=self.device).contiguous()
+        w_zp = w_zp.to(dtype=scale_dtype, device=self.device).contiguous()
+        return x, w, wq, w_scale, w_zp
+
+    def _dequantised_weight(
+        self,
+        wq: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_zp: torch.Tensor,
+    ) -> torch.Tensor:
+        """[N, K] fp32 weights as the kernel builds them before the MFMA."""
+        N, packed_k = wq.shape
+        K = 2 * packed_k
+        group_size = K // w_scale.shape[0]
+        packed_bytes = wq.view(torch.uint8).to(torch.int32)
+        low_nibbles = packed_bytes & 0xF
+        high_nibbles = packed_bytes >> 4
+        nibbles = torch.stack((low_nibbles, high_nibbles), dim=-1).reshape(N, K)
+        signed_q = ((nibbles ^ 8) - 8).float()
+        group_of_k = torch.arange(K, device=wq.device) // group_size
+        scale_per_k = w_scale.float()[group_of_k].T
+        zero_per_k = w_zp.float()[group_of_k].T
+        w_fp32 = signed_q * scale_per_k + zero_per_k
+        if self.arch == "gfx950":
+            return w_fp32.to(torch.bfloat16).float()
+        upper_16_bits = w_fp32.view(torch.int32) & ~0xFFFF
+        return upper_16_bits.view(torch.float32)
+
+    def _check_against_unquantised(
+        self, y: torch.Tensor, x: torch.Tensor, w: torch.Tensor
+    ) -> None:
+        """y against x @ w.T with the original weights, at the Triton tests' tolerance."""
+        K = x.shape[-1]
+        N = w.shape[0]
+        x_rows = x.reshape(-1, K).float()
+        y_ref = (x_rows @ w.float().T).reshape(*x.shape[:-1], N)
+        self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertEqual(y.shape, y_ref.shape)
+        torch.testing.assert_close(
+            y.float(), y_ref, atol=self.QUANTISED_ATOL, rtol=self.QUANTISED_RTOL
+        )
+
+    def _check_against_dequantised(
+        self,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_zp: torch.Tensor,
+    ) -> None:
+        """y against x @ dequant(wq).T, at the tight tolerance."""
+        K = x.shape[-1]
+        N = wq.shape[0]
+        x_rows = x.reshape(-1, K).float()
+        w_dequantised = self._dequantised_weight(wq, w_scale, w_zp)
+        y_ref = (x_rows @ w_dequantised.T).reshape(*x.shape[:-1], N)
+        self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertEqual(y.shape, y_ref.shape)
+        torch.testing.assert_close(
+            y.float(), y_ref, atol=self.DEQUANTISED_ATOL, rtol=self.DEQUANTISED_RTOL
+        )
+
+    def _dequantised_reference(self, x, wq, w_scale, w_zp) -> torch.Tensor:
+        """x @ dequant(wq).T in fp32, for a 2D plain wq."""
+        K = x.shape[-1]
+        w_dequantised = self._dequantised_weight(wq, w_scale, w_zp)
+        y = x.reshape(-1, K).float() @ w_dequantised.T
+        return y.reshape(*x.shape[:-1], wq.shape[0])
+
+    def _assert_dequantised_close(self, y, y_ref) -> None:
+        self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertEqual(y.shape, y_ref.shape)
+        torch.testing.assert_close(
+            y.float(), y_ref, atol=self.DEQUANTISED_ATOL, rtol=self.DEQUANTISED_RTOL
+        )
+
+    @parameterized.expand(
+        [
+            # (name, x_shape, N, group_size, scale_dtype)
+            ("small", (1, 256), 256, 128, torch.float32),
+            ("medium", (512, 512), 1024, 128, torch.float32),
+            ("large", (2048, 1024), 4096, 128, torch.float32),
+            ("m_zero", (0, 512), 256, 128, torch.float32),
+            ("m_17", (17, 1024), 512, 128, torch.float32),
+            ("n_tail", (64, 512), 1008, 128, torch.float32),
+            ("k_half_window", (64, 1088), 256, 64, torch.float32),
+            ("group_64", (64, 1024), 512, 64, torch.float32),
+            ("bf16_scales", (64, 1024), 512, 128, torch.bfloat16),
+            ("x_3d", (2, 33, 512), 384, 128, torch.float32),
+        ]
+    )
+    def test_shuffled_accuracy(
+        self,
+        name: str,
+        x_shape: tuple[int, ...],
+        N: int,
+        group_size: int,
+        scale_dtype: torch.dtype,
+    ) -> None:
+        x, w, wq, w_scale, w_zp = self._make_operands(
+            x_shape, N, group_size, scale_dtype
+        )
+        self.assertTrue(
+            self._kernel_runs(x, wq, w_scale, w_zp),
+            f"{name}: expected the FlyDSL kernel to run this shape",
+        )
+        y = torch.ops.mslk.bf16i4bf16_shuffled(
+            x, self.reorder_weight(wq), w_scale, w_zp
+        )
+        self._check_against_unquantised(y, x, w)
+
+    @parameterized.expand([("f32", torch.float32), ("bf16", torch.bfloat16)])
+    def test_preshuffle_i4_reorders_in_place(
+        self, _name: str, scale_dtype: torch.dtype
+    ) -> None:
+        # As CUDA's bf16 path: the weight keeps its [N, K/2] shape and is
+        # reordered in place, and the scale passes through.
+        _, _, wq, w_scale, _ = self._make_operands((1, 1024), 512, 128, scale_dtype)
+        expected = self.reorder_weight(wq)
+        wq_out, scale_out = torch.ops.mslk.preshuffle_i4(wq, w_scale)
+        self.assertEqual(wq_out.data_ptr(), wq.data_ptr())
+        self.assertEqual(wq_out.dtype, torch.int8)
+        self.assertEqual(tuple(wq_out.shape), (512, 512))
+        torch.testing.assert_close(wq_out, expected, atol=0, rtol=0)
+        self.assertEqual(scale_out.data_ptr(), w_scale.data_ptr())
+
+        _, _, other, _, _ = self._make_operands((1, 1024), 512, 128, scale_dtype)
+        stacked = torch.stack([other, other.flip(0)])
+        expected_second = self.reorder_weight(other.flip(0))
+        stacked_out, _ = torch.ops.mslk.preshuffle_i4(
+            stacked, torch.stack([w_scale, w_scale])
+        )
+        self.assertEqual(tuple(stacked_out.shape), (2, 512, 512))
+        torch.testing.assert_close(stacked_out[1], expected_second, atol=0, rtol=0)
+
+    @parameterized.expand([("n_100", 100, 512), ("k_96", 512, 96)])
+    def test_preshuffle_i4_rejects_shapes_without_a_reordered_form(
+        self, _name: str, N: int, K: int
+    ) -> None:
+        wq = torch.zeros((N, K // 2), dtype=torch.int8, device=self.device)
+        w_scale = torch.ones((1, N), dtype=torch.bfloat16, device=self.device)
+        with self.assertRaisesRegex(ValueError, "N % 16 == 0 and K % 64 == 0"):
+            torch.ops.mslk.preshuffle_i4(wq, w_scale)
+
+    def test_preshuffle_i4_fp8_path_unchanged(self) -> None:
+        _, _, wq, _, _ = self._make_operands((1, 1024), 512, 128, torch.bfloat16)
+        fp8_scale = torch.ones(8, 8, 512, device=self.device).to(torch.float8_e4m3fn)
+        wq_out, scale_out = torch.ops.mslk.preshuffle_i4(wq, fp8_scale)
+        torch.testing.assert_close(wq_out, wq, atol=0, rtol=0)
+        self.assertEqual(scale_out.data_ptr(), fp8_scale.data_ptr())
+
+    def test_fakes_match_real_shapes(self) -> None:
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (1, 1024), 512, 128, torch.bfloat16
+        )
+        with FakeTensorMode() as mode:
+            fake = mode.from_tensor
+            wq_fake, _ = torch.ops.mslk.preshuffle_i4(fake(wq), fake(w_scale))
+            y_fake = torch.ops.mslk.bf16i4bf16_shuffled(
+                fake(x), wq_fake, fake(w_scale), fake(w_zp)
+            )
+        wq_real, _ = torch.ops.mslk.preshuffle_i4(wq, w_scale)
+        y_real = torch.ops.mslk.bf16i4bf16_shuffled(x, wq_real, w_scale, w_zp)
+        self.assertEqual(wq_fake.shape, wq_real.shape)
+        self.assertEqual(y_fake.shape, y_real.shape)
+
+    def test_weight_row_block_past_int32_extent_unsupported(self) -> None:
+        # At K = 2^28 one 16-row block of the reordered weight is 2^31 bytes, an
+        # extent FlyDSL cannot pass, although every operand is below 4 GiB.
+        # Only the checks run, so the tensors are never read.
+        N, K, group_size = 16, 2**28, 128
+        x = torch.empty((1, K), dtype=torch.bfloat16, device=self.device)
+        wq = torch.empty((N, K // 2), dtype=torch.int8, device=self.device)
+        w_scale = torch.empty((K // group_size, N), device=self.device)
+        w_zp = torch.empty((K // group_size, N), device=self.device)
+        self.assertRegex(
+            self.shuffled_error(x, wq, w_scale, w_zp), "16-row block .* 2\\^31"
+        )
+
+    def test_inference_mode_weight(self) -> None:
+        # Serving code builds weights under inference mode.
+        with torch.inference_mode():
+            x, _, wq, w_scale, w_zp = self._make_operands(
+                (64, 1024), 512, 128, torch.float32
+            )
+            self.assertTrue(wq.is_inference())
+            y = torch.ops.mslk.bf16i4bf16_shuffled(
+                x, self.reorder_weight(wq), w_scale, w_zp
+            )
+            self._check_against_dequantised(y, x, wq, w_scale, w_zp)
+
+    def test_weight_larger_than_2gib(self) -> None:
+        # A reordered weight past 2^31 bytes: the output columns whose weight
+        # rows lie past that byte are compared against the reference.
+        N, K, group_size = 16400, 262144, 128
+        packed_row_bytes = K // 2
+        weight_bytes = N * packed_row_bytes
+        # The reorder holds the weight unpacked to one byte per nibble, plus
+        # permuted copies of that, on top of the weight and its reordered copy.
+        required_bytes = 10 * weight_bytes
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < required_bytes:
+            self.skipTest(
+                f"needs {required_bytes / 2**30:.0f} GiB free, {free_bytes / 2**30:.0f} GiB available"
+            )
+
+        # Random packed bytes stand in for quantised weights: the kernel reads
+        # any byte pattern, and quantising a 16400 x 262144 bf16 weight would
+        # need several times more memory.
+        wq = torch.randint(
+            -128, 128, (N, packed_row_bytes), dtype=torch.int8, device=self.device
+        )
+        num_groups = K // group_size
+        w_scale = (
+            torch.rand(num_groups, N, device=self.device) * 0.01 + 0.001
+        ).contiguous()
+        w_zp = (torch.randn(num_groups, N, device=self.device) * 0.01).contiguous()
+        x = torch.randn(1, K, dtype=torch.bfloat16, device=self.device) * 0.1
+        self.assertTrue(self._kernel_runs(x, wq, w_scale, w_zp))
+
+        y = torch.ops.mslk.bf16i4bf16_shuffled(
+            x, self.reorder_weight(wq), w_scale, w_zp
+        )
+
+        first_row_past_2gib = 2**31 // packed_row_bytes
+        checked_rows = slice(first_row_past_2gib - 16, N)
+        self._check_against_dequantised(
+            y[:, checked_rows],
+            x,
+            wq[checked_rows],
+            w_scale[:, checked_rows],
+            w_zp[:, checked_rows],
+        )
+
+    def test_output_larger_than_2gib(self) -> None:
+        # An output of 262144 x 4112 bf16 is past 2^31 bytes, and N = 4112
+        # masks the N-tail stores of every 64- or 128-wide tile. Byte
+        # 0x7FFFFFFF, where a masked lane is sent, lies in row 261123, so all
+        # of that row is compared, with the first and last rows.
+        M, N, K, group_size = 262144, 4112, 64, 64
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes < 3 * M * N * 2:
+            self.skipTest(f"needs {3 * M * N * 2 / 2**30:.0f} GiB free")
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (M, K), N, group_size, torch.float32
+        )
+        self.assertTrue(self._kernel_runs(x, wq, w_scale, w_zp))
+        y = torch.ops.mslk.bf16i4bf16_shuffled(
+            x, self.reorder_weight(wq), w_scale, w_zp
+        )
+        self.assertGreater(y.numel() * y.element_size(), 2**31)
+        checked_rows = [0, 0x7FFFFFFF // (2 * N), M - 1]
+        self.assertEqual(checked_rows[1], 261123)
+        self._assert_dequantised_close(
+            y[checked_rows],
+            self._dequantised_reference(x[checked_rows], wq, w_scale, w_zp),
+        )
+
+    @parameterized.expand([("f32", torch.float32), ("bf16", torch.bfloat16)])
+    def test_zero_weight_with_huge_scale_is_not_nan(
+        self, _name: str, scale_dtype: torch.dtype
+    ) -> None:
+        # 16 * 2^124 overflows f32; the kernel clamps it, so q = 0 gives z.
+        x = torch.randn(64, 128, dtype=torch.bfloat16, device=self.device)
+        wq = torch.zeros(64, 64, dtype=torch.int8, device=self.device)
+        w_scale = torch.full((2, 64), 2.0**124, device=self.device).to(scale_dtype)
+        w_zp = torch.zeros(2, 64, device=self.device).to(scale_dtype)
+        y = torch.ops.mslk.bf16i4bf16_shuffled(
+            x, self.reorder_weight(wq), w_scale, w_zp
+        )
+        self.assertFalse(bool(y.isnan().any()))
+        self.assertTrue(bool((y == 0).all()))
+
+    def _make_stack(self, count, N, K, group_size):
+        """count plain weights stacked, with scales and zeros [count, K/g, N]."""
+        made = [
+            self._make_operands((1, K), N, group_size, torch.bfloat16)[2:]
+            for _ in range(count)
+        ]
+        return tuple(torch.stack(parts) for parts in zip(*made))
+
+    def test_batched_accuracy(self) -> None:
+        B, M, N, K = 3, 33, 512, 1024
+        wq, w_scale, w_zp = self._make_stack(B, N, K, 128)
+        x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device) * 0.1
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        y = torch.ops.mslk.bf16i4bf16_shuffled_batched(x, wq_reordered, w_scale, w_zp)
+        y_ref = torch.stack(
+            [
+                self._dequantised_reference(x[b], wq[b], w_scale[b], w_zp[b])
+                for b in range(B)
+            ]
+        )
+        self._assert_dequantised_close(y, y_ref)
+
+    def test_batched_flat_scale(self) -> None:
+        # The CUDA op reads scales flat, [B * K/g, N]; the stacked form
+        # quantize_int4_preshuffle returns holds the same bytes.
+        B, M, N, K = 2, 16, 512, 1024
+        wq, w_scale, w_zp = self._make_stack(B, N, K, 128)
+        x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        y_stacked = torch.ops.mslk.bf16i4bf16_shuffled_batched(
+            x, wq_reordered, w_scale, w_zp
+        )
+        y_flat = torch.ops.mslk.bf16i4bf16_shuffled_batched(
+            x, wq_reordered, w_scale.reshape(-1, N), w_zp.reshape(-1, N)
+        )
+        torch.testing.assert_close(y_flat, y_stacked, atol=0, rtol=0)
+
+    def test_batched_flat_scale_not_split_by_batch_raises(self) -> None:
+        B, M, N, K = 2, 16, 512, 1024
+        wq, w_scale, w_zp = self._make_stack(B, N, K, 128)
+        x = torch.randn(B, M, K, dtype=torch.bfloat16, device=self.device)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        flat_scale = w_scale.reshape(-1, N)[:-1]
+        flat_zero = w_zp.reshape(-1, N)[:-1]
+        with self.assertRaisesRegex(RuntimeError, "the scale must be"):
+            torch.ops.mslk.bf16i4bf16_shuffled_batched(
+                x, wq_reordered, flat_scale, flat_zero
+            )
+
+    def test_reordered_weight_of_wrong_dtype_raises(self) -> None:
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (16, 1024), 512, 128, torch.bfloat16
+        )
+        wq_reordered = self.reorder_weight(wq).view(torch.uint8)
+        with self.assertRaisesRegex(RuntimeError, "must be int8"):
+            torch.ops.mslk.bf16i4bf16_shuffled(x, wq_reordered, w_scale, w_zp)
+
+    def test_scale_that_does_not_split_k_raises(self) -> None:
+        # K = 4224 = 66 * 64. A 65-row scale gives 4224 // 65 = 64, a group
+        # size the kernel accepts, so only the divisibility check stops the
+        # kernel from reading a 66th scale row.
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (16, 4224), 512, 64, torch.bfloat16
+        )
+        wq_reordered = self.reorder_weight(wq)
+        with self.assertRaisesRegex(RuntimeError, r"is not \[K/g, N\]"):
+            torch.ops.mslk.bf16i4bf16_shuffled(x, wq_reordered, w_scale[:65], w_zp[:65])
+
+    def test_grouped_m_sizes_of_wrong_length_raises(self) -> None:
+        wq, w_scale, w_zp = self._make_stack(3, 512, 256, 128)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        x = torch.randn(10, 256, dtype=torch.bfloat16, device=self.device)
+        M_sizes = torch.tensor([4, 6], dtype=torch.int64, device=self.device)
+        with self.assertRaisesRegex(RuntimeError, r"int64 or int32 \[3\]"):
+            torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+                x, wq_reordered, w_scale, w_zp, M_sizes
+            )
+
+    @parameterized.expand(
+        [("2d",), ("batched_stacked_scale",), ("batched_flat_scale",), ("grouped",)]
+    )
+    def test_without_flydsl_the_shuffled_ops_run_triton(self, case: str) -> None:
+        # A FlyDSL older than the minimum counts as absent. Then the _shuffled
+        # ops run the Triton kernels on the reordered weight in place, which
+        # match those kernels on the plain weight up to the order of the K sum.
+        from unittest import mock
+
+        from mslk.gemm.triton.int4_gemm import (
+            matmul_bf16i4_rowwise,
+            matmul_bf16i4_rowwise_batched,
+        )
+        from mslk.gemm.triton.int4_grouped_gemm import matmul_bf16i4_rowwise_grouped
+
+        N, K = 512, 1024
+        if case == "2d":
+            x, _, wq, w_scale, w_zp = self._make_operands(
+                (16, K), N, 128, torch.bfloat16
+            )
+            run_op = torch.ops.mslk.bf16i4bf16_shuffled
+            op_args = (w_scale, w_zp)
+            run_triton = matmul_bf16i4_rowwise
+            triton_args = (w_scale, w_zp)
+        elif case.startswith("batched"):
+            wq, w_scale, w_zp = self._make_stack(2, N, K, 128)
+            x = torch.randn(2, 16, K, dtype=torch.bfloat16, device=self.device)
+            flat_scale, flat_zp = w_scale.reshape(-1, N), w_zp.reshape(-1, N)
+            run_op = torch.ops.mslk.bf16i4bf16_shuffled_batched
+            if case == "batched_stacked_scale":
+                op_args = (w_scale, w_zp)
+            else:
+                op_args = (flat_scale, flat_zp)
+            run_triton = matmul_bf16i4_rowwise_batched
+            triton_args = (flat_scale, flat_zp)
+        else:
+            wq, w_scale, w_zp = self._make_stack(3, N, K, 128)
+            x = torch.randn(200, K, dtype=torch.bfloat16, device=self.device)
+            m_sizes = torch.tensor([70, 0, 130], dtype=torch.int32, device=self.device)
+            run_op = torch.ops.mslk.bf16i4bf16_shuffled_grouped
+            op_args = (w_scale, w_zp, m_sizes)
+            run_triton = matmul_bf16i4_rowwise_grouped
+            triton_args = (w_scale, w_zp, m_sizes)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+
+        flydsl_module_lookup = mslk.gemm._flydsl_gemm_module
+        flydsl_module_lookup.cache_clear()
+        try:
+            with mock.patch(
+                "mslk.flydsl.common.is_flydsl_version_at_least", return_value=False
+            ):
+                y = run_op(x, wq_reordered, *op_args)
+        finally:
+            flydsl_module_lookup.cache_clear()
+
+        y_triton = run_triton(x, wq, *triton_args)
+        torch.testing.assert_close(y, y_triton, atol=1e-3, rtol=1.6e-2)
+
+    @parameterized.expand(
+        [
+            ("empty_middle_group", (70, 0, 130)),
+            ("equal", (64, 64)),
+            ("partial_and_empty", (1, 0, 0, 5)),
+        ]
+    )
+    def test_grouped_accuracy(self, _name: str, m_sizes: tuple[int, ...]) -> None:
+        G, N, K = len(m_sizes), 512, 256
+        wq, w_scale, w_zp = self._make_stack(G, N, K, 128)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        M_sizes = torch.tensor(m_sizes, dtype=torch.int64, device=self.device)
+        x = torch.randn(sum(m_sizes), K, dtype=torch.bfloat16, device=self.device)
+        y = torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+            x, wq_reordered, w_scale, w_zp, M_sizes
+        )
+        group_rows = torch.split(x, list(m_sizes))
+        y_ref = torch.cat(
+            [
+                self._dequantised_reference(rows, wq[g], w_scale[g], w_zp[g])
+                for g, rows in enumerate(group_rows)
+            ]
+        )
+        self._assert_dequantised_close(y, y_ref)
+
+    def test_grouped_int32_m_sizes(self) -> None:
+        # The CUDA op takes int32 row counts too; the kernel reads int64, so
+        # the op converts them on the device.
+        wq, w_scale, w_zp = self._make_stack(3, 512, 256, 128)
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        x = torch.randn(200, 256, dtype=torch.bfloat16, device=self.device)
+        row_counts = [70, 0, 130]
+        y_int64 = torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+            x,
+            wq_reordered,
+            w_scale,
+            w_zp,
+            torch.tensor(row_counts, dtype=torch.int64, device=self.device),
+        )
+        y_int32 = torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+            x,
+            wq_reordered,
+            w_scale,
+            w_zp,
+            torch.tensor(row_counts, dtype=torch.int32, device=self.device),
+        )
+        torch.testing.assert_close(y_int32, y_int64, atol=0, rtol=0)
+
+    def test_graph_capture_records_only_the_gemm(self) -> None:
+        # The reorder happens before capture, so replaying the graph runs the
+        # GEMM alone; the grouped op reads M_sizes on the device only, and
+        # converts int32 row counts there too.
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (65, 1024), 512, 128, torch.bfloat16
+        )
+        wq_reordered, _ = torch.ops.mslk.preshuffle_i4(wq.clone(), w_scale)
+        B = 3
+        stack, stack_scale, stack_zero = self._make_stack(B, 512, 1024, 128)
+        stack_reordered, _ = torch.ops.mslk.preshuffle_i4(stack.clone(), stack_scale)
+        x_batched = torch.randn(B, 33, 1024, dtype=torch.bfloat16, device=self.device)
+        M_sizes = torch.tensor([70, 0, 130], dtype=torch.int64, device=self.device)
+        M_sizes_int32 = M_sizes.to(torch.int32)
+        x_grouped = torch.randn(200, 1024, dtype=torch.bfloat16, device=self.device)
+        calls = {
+            "2d": lambda: torch.ops.mslk.bf16i4bf16_shuffled(
+                x, wq_reordered, w_scale, w_zp
+            ),
+            "batched": lambda: torch.ops.mslk.bf16i4bf16_shuffled_batched(
+                x_batched, stack_reordered, stack_scale, stack_zero
+            ),
+            "grouped": lambda: torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+                x_grouped, stack_reordered, stack_scale, stack_zero, M_sizes
+            ),
+            # The int32 -> int64 conversion is captured with the GEMM.
+            "grouped_int32": lambda: torch.ops.mslk.bf16i4bf16_shuffled_grouped(
+                x_grouped, stack_reordered, stack_scale, stack_zero, M_sizes_int32
+            ),
+        }
+        for name, call in calls.items():
+            expected = call()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = call()
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(captured, expected, atol=0, rtol=0, msg=name)
+
+    @parameterized.expand(
+        [
+            # (name, M, N, K, group_size, tile config; None runs the default for M)
+            ("m1_default", 1, 13312, 6656, 128, None),
+            ("m100_n_tail_k_tail_default", 100, 13328, 6720, 64, None),
+            (
+                "m100_waves_4x1",
+                100,
+                13328,
+                6720,
+                64,
+                {"tile_m": 64, "tile_n": 64, "tile_k": 128, "waves_m": 4, "waves_n": 1},
+            ),
+            (
+                "m100_waves_per_eu_2",
+                100,
+                13328,
+                6720,
+                64,
+                {"tile_m": 64, "tile_n": 64, "tile_k": 128, "waves_per_eu": 2},
+            ),
+            (
+                "m300_waves_2x2_k_tail",
+                300,
+                1024,
+                1088,
+                64,
+                {
+                    "tile_m": 128,
+                    "tile_n": 128,
+                    "tile_k": 64,
+                    "waves_m": 2,
+                    "waves_n": 2,
+                },
+            ),
+            (
+                "m2048_rolled",
+                2048,
+                16384,
+                16384,
+                128,
+                {"tile_m": 256, "tile_n": 128, "tile_k": 64, "roll_k": True},
+            ),
+            (
+                "m2048_unrolled",
+                2048,
+                16384,
+                16384,
+                128,
+                {"tile_m": 256, "tile_n": 128, "tile_k": 64, "roll_k": False},
+            ),
+            (
+                "m2048_unrolled_k_half_window",
+                2048,
+                1024,
+                2112,
+                64,
+                {"tile_m": 256, "tile_n": 128, "tile_k": 64, "roll_k": False},
+            ),
+        ]
+    )
+    def test_tile_config_edges(
+        self,
+        name: str,
+        M: int,
+        N: int,
+        K: int,
+        group_size: int,
+        tile: Optional[dict],
+    ) -> None:
+        # Explicit tile configs the default path may never pick, launched
+        # directly so each wave grid, padding and loop shape runs.
+        if tile is not None and tile.get("roll_k") is False and self.arch == "gfx942":
+            self.skipTest("the dispatch never picks the unrolled K loop on gfx942")
+        if tile is None:
+            tile = self.default_tile_config(
+                self.next_pow2(M), N, 1, self.arch, self.compute_units
+            )
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (M, K), N, group_size, torch.float32
+        )
+        y = torch.empty((M, N), dtype=torch.bfloat16, device=self.device)
+        self.launch(
+            x,
+            self.reorder_weight(wq),
+            w_scale,
+            w_zp,
+            y,
+            self.next_pow2(M),
+            N,
+            K,
+            group_size,
+            self.scale_dtypes[w_scale.dtype],
+            **tile,
+        )
+        self._check_against_dequantised(y, x, wq, w_scale, w_zp)
+
+    def test_unrolled_k_rule_counts_workgroups(self) -> None:
+        # Unrolled only on gfx950, at tile_m 256 and tile_k 64, once the grid
+        # has more workgroups than CUs.
+        compute_units = 256
+        cases = [
+            # (name, m_bucket, n, num_groups, arch, tile_n, tile_k, unrolled)
+            ("128_workgroups", 2048, 2048, 1, "gfx950", 128, 64, False),
+            ("512_workgroups", 1024, 16384, 1, "gfx950", 128, 64, True),
+            ("256_workgroups_equal_cus", 2048, 4096, 1, "gfx950", 128, 64, False),
+            ("groups_count", 2048, 2048, 4, "gfx950", 128, 64, True),
+            ("own_tile_n", 2048, 4096, 1, "gfx950", 64, 64, True),
+            ("gfx942", 4096, 16384, 1, "gfx942", 128, 64, False),
+            ("tile_k_128", 4096, 16384, 1, "gfx950", 128, 128, False),
+        ]
+        for name, m_bucket, n, num_groups, arch, tile_n, tile_k, unrolled in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    self.unrolled_k_loop_measured_faster(
+                        m_bucket,
+                        n,
+                        num_groups,
+                        arch,
+                        compute_units,
+                        256,
+                        tile_n,
+                        tile_k,
+                    ),
+                    unrolled,
+                )
+
+    @parameterized.expand(
+        [
+            ("half_k_window", 2048, 1024, 2112, 64),
+            ("partial_m_tile", 300, 2048, 4096, 128),
+        ]
+    )
+    def test_rolled_and_unrolled_k_loops_agree_bitwise(
+        self, name: str, M: int, N: int, K: int, group_size: int
+    ) -> None:
+        # The default picks the K loop from N, the group count and the CU
+        # count, so a call must give the same bits whichever loop it gets.
+        if self.arch == "gfx942":
+            self.skipTest("the dispatch never picks the unrolled K loop on gfx942")
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (M, K), N, group_size, torch.float32
+        )
+        w_reordered = self.reorder_weight(wq)
+        outputs = []
+        for roll_k in (True, False):
+            y = torch.empty((M, N), dtype=torch.bfloat16, device=self.device)
+            self.launch(
+                x,
+                w_reordered,
+                w_scale,
+                w_zp,
+                y,
+                self.next_pow2(M),
+                N,
+                K,
+                group_size,
+                self.scale_dtypes[w_scale.dtype],
+                tile_m=256,
+                tile_n=128,
+                tile_k=64,
+                roll_k=roll_k,
+            )
+            outputs.append(y)
+        rolled, unrolled = outputs
+        self.assertTrue(torch.equal(rolled, unrolled))
+
+    # The gfx950 hazard of llvm/llvm-project#233970: a packed FP32 FMA, MUL or
+    # ADD whose op_sel makes the low result read src1's high half reads 0 on
+    # lanes 48-63 when it issues next to an MFMA. Its op_sel's second bit is
+    # src1's.
+    PACKED_FP32_READING_SRC1_HIGH = re.compile(
+        r"\bv_pk_(fma|mul|add)_f32\b.*\bop_sel:\[[01],1"
+    )
+
+    # Compiles every tile the guard covers, each into its own dump directory
+    # (the kernel name carries the tile, waves, scale dtype and group size),
+    # and prints how many it compiled.
+    COMPILE_GUARDED_TILES = textwrap.dedent(
+        """
+        import torch
+        from mslk.gemm.flydsl.bf16i4_gemm import (
+            CANDIDATE_TILES, MFMA_TILE, SCALE_DTYPES, default_tile_config,
+            launch, next_pow2,
+        )
+
+        n, k = 512, 1024
+        # One 16-column block per wave, where pairing column blocks cannot
+        # apply, and every default tile with both K loops, whichever the
+        # workgroup count would pick.
+        tiles = [
+            tile for tile in CANDIDATE_TILES
+            if tile["tile_n"] // tile["waves_n"] == MFMA_TILE
+        ]
+        for m in (1, 16, 32, 64, 128, 256, 2048):
+            for roll_k in (True, False):
+                default = {
+                    "waves_m": 1, "waves_n": 4, "waves_per_eu": 0,
+                    **default_tile_config(m, n, 1, "gfx950", compute_units=1),
+                    "roll_k": roll_k,
+                }
+                if default not in tiles:
+                    tiles.append(default)
+        compiled = 0
+        for tile in tiles:
+            for scale_dtype in (torch.bfloat16, torch.float32):
+                for group_size in (64, 128):
+                    m = tile["tile_m"]
+                    scale = torch.ones(
+                        (k // group_size, n), dtype=scale_dtype, device="cuda"
+                    )
+                    launch(
+                        torch.zeros((m, k), dtype=torch.bfloat16, device="cuda"),
+                        torch.zeros((n, k // 2), dtype=torch.int8, device="cuda"),
+                        scale,
+                        torch.zeros_like(scale),
+                        torch.empty((m, n), dtype=torch.bfloat16, device="cuda"),
+                        next_pow2(m), n, k, group_size, SCALE_DTYPES[scale_dtype],
+                        **tile,
+                    )
+                    compiled += 1
+        torch.cuda.synchronize()
+        print(compiled)
+        """
+    )
+
+    def test_op_sel_pattern_matches_the_hazard_form(self) -> None:
+        # The first line is from the kernel that failed on gfx950
+        # (llvm/llvm-project#233970); the second reads src1's low half.
+        hazard = (
+            "v_pk_fma_f32 v[98:99], v[96:97], v[84:85], v[86:87] "
+            "op_sel:[0,1,0] op_sel_hi:[1,1,0]"
+        )
+        safe = "v_pk_fma_f32 v[54:55], v[52:53], v[84:85], v[56:57] op_sel_hi:[1,0,0]"
+        self.assertIsNotNone(self.PACKED_FP32_READING_SRC1_HIGH.search(hazard))
+        self.assertIsNone(self.PACKED_FP32_READING_SRC1_HIGH.search(safe))
+        self.assertIsNotNone(
+            self.PACKED_FP32_READING_SRC1_HIGH.search(
+                "v_pk_mul_f32 v[0:1], v[2:3], v[4:5] op_sel:[0,1]"
+            )
+        )
+
+    def test_no_tile_emits_the_gfx950_op_sel_hazard(self) -> None:
+        # Pairing column blocks keeps LLVM from addressing a shared multiplier
+        # through op_sel, but only where a wave has an even number of 16-column
+        # blocks. With one block per wave, the decode default among them, it
+        # depends on register allocation, and a failure would be silent zeros,
+        # so every such tile is compiled and its ISA searched.
+        if self.arch != "gfx950":
+            self.skipTest("the op_sel hazard is specific to gfx950")
+        with tempfile.TemporaryDirectory() as dump_dir:
+            env = {
+                **os.environ,
+                "FLYDSL_DUMP_IR": "1",
+                "FLYDSL_DUMP_DIR": dump_dir,
+                # Compile every tile here rather than load it from a cache,
+                # which would dump nothing.
+                "FLYDSL_RUNTIME_ENABLE_CACHE": "0",
+                "FLYDSL_RUNTIME_CACHE_DIR": os.path.join(dump_dir, "empty_cache"),
+            }
+            env.pop("MSLK_FLYDSL_DISABLE_JIT", None)
+            run = subprocess.run(
+                [sys.executable, "-c", self.COMPILE_GUARDED_TILES],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+            compiled = int(run.stdout.strip().splitlines()[-1])
+            isa_paths = glob.glob(os.path.join(dump_dir, "*", "*final_isa.s"))
+            self.assertEqual(len(isa_paths), compiled, "a tile's ISA was not dumped")
+            offending = []
+            for path in isa_paths:
+                with open(path) as isa:
+                    offending += [
+                        f"{os.path.basename(os.path.dirname(path))}: {line.strip()}"
+                        for line in isa
+                        if self.PACKED_FP32_READING_SRC1_HIGH.search(line)
+                    ]
+        self.assertEqual(offending, [], "\n".join(offending[:10]))
 
 
 @skipUnlessRocm()
@@ -2143,10 +3006,8 @@ class FP8Int4TritonROCmTest(unittest.TestCase):
 @skipUnlessRocm()
 class BF16Int4TritonROCmGroupedTests(unittest.TestCase):
     """
-    Tests for the Triton BF16xINT4 grouped GEMM on AMD GPUs.
-
-    bf16i4bf16_shuffled_grouped is routed through the rowwise kernel on ROCm
-    (the CUTLASS shuffle layout does not exist on AMD).
+    Tests for the Triton BF16xINT4 grouped GEMM on AMD GPUs, called directly
+    on plain weights at any shape.
     """
 
     @classmethod
@@ -2187,9 +3048,9 @@ class BF16Int4TritonROCmGroupedTests(unittest.TestCase):
         w_scale_group = torch.stack(scale_list, dim=0)
         w_zero_group = torch.stack(zero_list, dim=0)
 
-        y = torch.ops.mslk.bf16i4bf16_shuffled_grouped(
-            X, WQ, w_scale_group, w_zero_group, M_sizes
-        )
+        from mslk.gemm.triton.int4_grouped_gemm import matmul_bf16i4_rowwise_grouped
+
+        y = matmul_bf16i4_rowwise_grouped(X, WQ, w_scale_group, w_zero_group, M_sizes)
         self.assertEqual(y.shape, (M_total, N))
         self.assertEqual(y.dtype, torch.bfloat16)
 

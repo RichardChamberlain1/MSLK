@@ -224,6 +224,63 @@ if torch.version.hip is not None:
         except RuntimeError:
             pass  # already registered (e.g. module imported more than once)
 
+    def _bf16i4_shuffled_backend() -> ModuleType:
+        """The module that serves the BF16 x INT4 _shuffled ops: the FlyDSL
+        kernel where it is opted into and runs on this GPU, Triton otherwise.
+        Both modules expose the same matmul_<op> entry points."""
+        mod = _flydsl_gemm_module("bf16i4_gemm")
+        if mod is not None and mod.is_supported():
+            return mod
+        from .triton import int4_shuffled_gemm
+
+        return int4_shuffled_gemm
+
+    def _bf16i4bf16_shuffled_rocm(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        w_scale_group: torch.Tensor,
+        w_zero_group: torch.Tensor,
+    ) -> torch.Tensor:
+        backend = _bf16i4_shuffled_backend()
+        return backend.matmul_bf16i4bf16_shuffled(X, W, w_scale_group, w_zero_group)
+
+    def _bf16i4bf16_shuffled_batched_rocm(
+        X: torch.Tensor,
+        WQ: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_zp: torch.Tensor,
+    ) -> torch.Tensor:
+        backend = _bf16i4_shuffled_backend()
+        return backend.matmul_bf16i4bf16_shuffled_batched(X, WQ, w_scale, w_zp)
+
+    def _bf16i4bf16_shuffled_grouped_rocm(
+        X: torch.Tensor,
+        WQ: torch.Tensor,
+        w_scale_group: torch.Tensor,
+        w_zero_group: torch.Tensor,
+        M_sizes: torch.Tensor,
+    ) -> torch.Tensor:
+        backend = _bf16i4_shuffled_backend()
+        return backend.matmul_bf16i4bf16_shuffled_grouped(
+            X, WQ, w_scale_group, w_zero_group, M_sizes
+        )
+
+    # The _shuffled ops take the weights preshuffle_i4 reorders into the FlyDSL
+    # kernel's layout. The FlyDSL kernel and the Triton backend
+    # (mslk/gemm/triton/int4_shuffled_gemm.py) both read them in place.
+    # bf16i4bf16_rowwise takes plain weights and stays on Triton
+    # (mslk/gemm/triton/int4_gemm.py).
+    for _bf16i4_op, _bf16i4_impl in (
+        ("bf16i4bf16_shuffled", _bf16i4bf16_shuffled_rocm),
+        ("bf16i4bf16_shuffled_batched", _bf16i4bf16_shuffled_batched_rocm),
+        ("bf16i4bf16_shuffled_grouped", _bf16i4bf16_shuffled_grouped_rocm),
+    ):
+        if hasattr(torch.ops, "mslk") and hasattr(torch.ops.mslk, _bf16i4_op):
+            try:
+                torch.library.impl(f"mslk::{_bf16i4_op}", "CUDA")(_bf16i4_impl)
+            except RuntimeError:
+                pass  # already registered (e.g. module imported more than once)
+
     if hasattr(torch.ops, "mslk") and hasattr(
         torch.ops.mslk, "f8f8bf16_groupwise_grouped"
     ):
