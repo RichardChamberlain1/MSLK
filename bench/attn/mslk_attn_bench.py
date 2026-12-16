@@ -11,7 +11,14 @@ Covers the attention entry points that run an MSLK kernel on both vendors:
 - ``forward`` / ``backward``: ``memory_efficient_attention_forward`` and
   ``memory_efficient_attention_backward`` pinned to MSLK's kernel on each GPU,
   FlyDSL on ROCm and CUTLASS Blackwell on SM100. Without ``op=``, CUDA's
-  default dispatch picks FlashAttention, which is not part of MSLK.
+  default dispatch picks FlashAttention, which is not part of MSLK;
+  ``--dispatch default`` times that default instead and prints the op it picks.
+- ``decode_splitk``: one-token decode with grouped-query heads through
+  ``triton_splitk.FwOp`` (Triton, same source on both).
+- ``decode``: the same decode shapes through each GPU's decode kernel, the
+  FlyDSL decoder on ROCm and CUTLASS Blackwell decode on SM100.
+- ``decode_flysplitk``: the same shapes through FlyDSL's split-K decode
+  (ROCm only; pair it with ``decode`` on SM100).
 - ``merge``: ``merge_attentions`` (Triton, same source on both).
 - ``mla_decode`` / ``mla_prefill``: ``mla_decode_fwd`` and ``mla_prefill_fwd``
   (Triton, same source on both).
@@ -37,7 +44,16 @@ from mslk.attention import fmha
 from mslk.attention.mla import mla_decode_fwd, mla_prefill_fwd
 from mslk.bench.common.utils import BenchOptions, do_bench
 
-ALL_KERNELS = ("forward", "backward", "merge", "mla_decode", "mla_prefill")
+ALL_KERNELS = (
+    "forward",
+    "backward",
+    "decode_splitk",
+    "decode",
+    "decode_flysplitk",
+    "merge",
+    "mla_decode",
+    "mla_prefill",
+)
 
 # DeepSeek-V3 MLA after weight absorption.
 MLA_NUM_HEADS = 128
@@ -66,6 +82,13 @@ def _mslk_fmha_ops() -> tuple[type, type]:
     if torch.version.hip is not None:
         return fmha.flydsl.FwOp, fmha.flydsl.BwOp
     return fmha.cutlass_blackwell.FwOp, fmha.cutlass_blackwell.BwOp
+
+
+def _mslk_decode_op() -> type:
+    """MSLK's own one-token decode kernel on this GPU."""
+    if torch.version.hip is not None:
+        return fmha.flydsl_decoder.FwOp
+    return fmha.cutlass_blackwell.FwOpDecode
 
 
 def _sdpa_ref(
@@ -98,14 +121,20 @@ def _supported(op: type, inp: fmha.Inputs) -> Optional[str]:
     return "; ".join(reasons) if reasons else None
 
 
-def bench_forward(B, S, H, D, causal, dtype, opts) -> None:
+def bench_forward(B, S, H, D, causal, dtype, opts, pinned: bool = True) -> None:
     fw, _ = _mslk_fmha_ops()
     q, k, v, bias = _fmha_inputs(B, S, H, D, causal, dtype)
     shape = f"B={B} S={S} H={H} D={D}{' causal' if causal else ''}"
-    skip = _supported(fw, fmha.Inputs(query=q, key=k, value=v, attn_bias=bias))
-    if skip:
-        print(f"{'forward':<12} {shape:<34} skipped: {skip}")
-        return
+    inp = fmha.Inputs(query=q, key=k, value=v, attn_bias=bias)
+    if pinned:
+        skip = _supported(fw, inp)
+        if skip:
+            print(f"{'forward':<12} {shape:<34} skipped: {skip}")
+            return
+    else:
+        fw = None
+        picked = fmha.dispatch._dispatch_fw(inp, False).NAME
+        print(f"dispatch     forward {shape} -> {picked}")
 
     def fn(q, k, v):
         return fmha.memory_efficient_attention_forward(q, k, v, bias, op=fw)
@@ -116,15 +145,21 @@ def bench_forward(B, S, H, D, causal, dtype, opts) -> None:
     _report("forward", shape, ms, err, _fmha_flops(B, S, H, D, causal), mem)
 
 
-def bench_backward(B, S, H, D, causal, dtype, opts) -> None:
+def bench_backward(B, S, H, D, causal, dtype, opts, pinned: bool = True) -> None:
     fw, bw = _mslk_fmha_ops()
     q, k, v, bias = _fmha_inputs(B, S, H, D, causal, dtype)
     shape = f"B={B} S={S} H={H} D={D}{' causal' if causal else ''}"
     inp = fmha.Inputs(query=q, key=k, value=v, attn_bias=bias)
-    skip = _supported(fw, inp) or _supported(bw, inp)
-    if skip:
-        print(f"{'backward':<12} {shape:<34} skipped: {skip}")
-        return
+    if pinned:
+        skip = _supported(fw, inp) or _supported(bw, inp)
+        if skip:
+            print(f"{'backward':<12} {shape:<34} skipped: {skip}")
+            return
+    else:
+        fw, bw = None, None
+        picked_fw = fmha.dispatch._dispatch_fw(inp, True).NAME
+        picked_bw = fmha.dispatch._dispatch_bw(inp, None).NAME
+        print(f"dispatch     backward {shape} -> {picked_fw} / {picked_bw}")
 
     out, lse = fmha.memory_efficient_attention_forward_requires_grad(
         q, k, v, bias, op=fw
@@ -146,6 +181,52 @@ def bench_backward(B, S, H, D, causal, dtype, opts) -> None:
     flops = 2.5 * _fmha_flops(B, S, H, D, causal)
     mem = 8 * B * S * H * D * q.element_size()
     _report("backward", shape, ms, err, flops, mem)
+
+
+def bench_decode(
+    name: str, op: type, B: int, Mk: int, Hq: int, Hkv: int, D: int, dtype, opts
+) -> None:
+    """One query token per sequence against a padded KV cache of Mk tokens.
+
+    The inference decode layout: B sequences packed into one formal batch, keys
+    padded to Mk per sequence and described by a
+    BlockDiagonalCausalWithOffsetPaddedKeysMask. Grouped-query heads use the
+    BMGHK layout: G = Hkv groups of Hq // Hkv query heads sharing one KV head.
+    K and V are passed with a single head per group and expanded inside the
+    timed call, so the rotating buffer copies the real KV cache and the kernels
+    still see stride-0 (shared) heads.
+    """
+    shape = f"B={B} KV={Mk} Hq={Hq} Hkv={Hkv} D={D}"
+    H = Hq // Hkv
+    q = torch.randn(1, B, Hkv, H, D, device="cuda", dtype=dtype)
+    k, v = (torch.randn(1, B * Mk, Hkv, 1, D, device="cuda", dtype=dtype) for _ in "kv")
+    full = (1, B * Mk, Hkv, H, D)
+    bias = fmha.attn_bias.BlockDiagonalCausalWithOffsetPaddedKeysMask.from_seqlens(
+        q_seqlen=[1] * B, kv_padding=Mk, kv_seqlen=[Mk] * B
+    )
+    skip = _supported(
+        op,
+        fmha.Inputs(query=q, key=k.expand(full), value=v.expand(full), attn_bias=bias),
+    )
+    if skip:
+        print(f"{name:<12} {shape:<34} skipped: {skip}")
+        return
+
+    def fn(q, k, v):
+        return fmha.memory_efficient_attention_forward(
+            q, k.expand(full), v.expand(full), bias, op=op
+        )
+
+    def per_seq(t: torch.Tensor, m: int) -> torch.Tensor:
+        """[1, B*m, Hkv, 1 or H, D] -> [B, m, Hq, D] in fp32."""
+        return t.expand(1, B * m, Hkv, H, D).reshape(B, m, Hq, D).float()
+
+    ref = _sdpa_ref(per_seq(q, 1), per_seq(k, Mk), per_seq(v, Mk), False)
+    err = _rel_err(per_seq(fn(q, k, v), 1), ref)
+    ms = do_bench(fn, (q, k, v), opts)
+    flops = 4 * B * Hq * Mk * D
+    mem = (2 * B * Mk * Hkv * D + 2 * B * Hq * D) * q.element_size()
+    _report(name, shape, ms, err, flops, mem)
 
 
 def bench_merge(num_splits: int, B: int, M: int, H: int, D: int, opts) -> None:
@@ -252,6 +333,23 @@ def bench_mla_prefill(batch: int, ctx_len: int, q_len: int, opts) -> None:
 @click.option("--head-dims", default="64,128", help="Comma separated D (fmha).")
 @click.option("--dtype", type=click.Choice(["bf16", "f16"]), default="bf16")
 @click.option(
+    "--dispatch",
+    type=click.Choice(["mslk", "default"]),
+    default="mslk",
+    help="forward/backward: pin MSLK's kernel with op= (mslk) or let the "
+    "dispatcher choose (default); the chosen op is printed per shape.",
+)
+@click.option("--decode-batch", default="1,16,64", help="Comma separated B (decode).")
+@click.option(
+    "--decode-kv", default="1024,4096,16384", help="Comma separated KV length (decode)."
+)
+@click.option(
+    "--decode-heads",
+    default="32:8,64:8",
+    help="Comma separated query:KV head counts (decode).",
+)
+@click.option("--decode-head-dim", default=128, type=int, help="D (decode).")
+@click.option(
     "--cuda-graph/--no-cuda-graph", default=True, help="Time CUDA-graph replays."
 )
 @click.option(
@@ -266,6 +364,11 @@ def main(
     heads: int,
     head_dims: str,
     dtype: str,
+    dispatch: str,
+    decode_batch: str,
+    decode_kv: str,
+    decode_heads: str,
+    decode_head_dim: int,
     cuda_graph: bool,
     rotating_buffer: bool,
 ) -> None:
@@ -284,16 +387,67 @@ def main(
         )
     )
 
+    pinned = dispatch == "mslk"
+    decode_cases = list(
+        itertools.product(
+            [int(b) for b in decode_batch.split(",")],
+            [int(m) for m in decode_kv.split(",")],
+            [tuple(int(h) for h in hh.split(":")) for hh in decode_heads.split(",")],
+        )
+    )
+
     header = ("Kernel", "Shape", "us", "TFLOPS", "GB/s", "RelErr")
     print("{:<12} {:<34} {:>10} {:>9} {:>9} {:>10}".format(*header))
     benches: dict[str, Callable[[], None]] = {
         "forward": lambda: [
-            bench_forward(B, S, heads, D, c, torch_dtype, opts)
+            bench_forward(B, S, heads, D, c, torch_dtype, opts, pinned)
             for B, S, D, c in fmha_cases
         ],
         "backward": lambda: [
-            bench_backward(B, S, heads, D, c, torch_dtype, opts)
+            bench_backward(B, S, heads, D, c, torch_dtype, opts, pinned)
             for B, S, D, c in fmha_cases
+        ],
+        "decode_splitk": lambda: [
+            bench_decode(
+                "decode_splitk",
+                fmha.triton_splitk.FwOp,
+                B,
+                Mk,
+                Hq,
+                Hkv,
+                decode_head_dim,
+                torch_dtype,
+                opts,
+            )
+            for B, Mk, (Hq, Hkv) in decode_cases
+        ],
+        "decode": lambda: [
+            bench_decode(
+                "decode",
+                _mslk_decode_op(),
+                B,
+                Mk,
+                Hq,
+                Hkv,
+                decode_head_dim,
+                torch_dtype,
+                opts,
+            )
+            for B, Mk, (Hq, Hkv) in decode_cases
+        ],
+        "decode_flysplitk": lambda: [
+            bench_decode(
+                "decode_flysplitk",
+                fmha.flydsl_splitk.FwOp,
+                B,
+                Mk,
+                Hq,
+                Hkv,
+                decode_head_dim,
+                torch_dtype,
+                opts,
+            )
+            for B, Mk, (Hq, Hkv) in decode_cases
         ],
         "merge": lambda: [bench_merge(n, 4, 1024, 16, 128, opts) for n in (2, 8)],
         "mla_decode": lambda: [
@@ -313,7 +467,11 @@ def main(
     print(f"    CUDA graph: {cuda_graph}")
     print(f"    Buffer rotation: {rotating_buffer}")
     fw, bw = _mslk_fmha_ops()
-    print(f"    forward/backward ops: {fw.NAME} / {bw.NAME}")
+    if pinned:
+        print(f"    forward/backward ops: {fw.NAME} / {bw.NAME}")
+    else:
+        print("    forward/backward ops: dispatcher default (see dispatch lines)")
+    print(f"    decode op: {_mslk_decode_op().NAME}")
 
 
 if __name__ == "__main__":

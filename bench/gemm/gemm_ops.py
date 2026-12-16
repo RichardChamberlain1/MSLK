@@ -1239,8 +1239,59 @@ class TorchFP8RowwiseGrouped(FP8RowwiseGrouped2D3D):
     def supported_accelerators(self) -> set[Accelerator]:
         return {
             Accelerator.NVIDIA_SM90,
+            Accelerator.NVIDIA_SM100,
+            Accelerator.NVIDIA_SM103,
             Accelerator.AMD_GFX942,
+            Accelerator.AMD_GFX950,
         }
+
+    @property
+    def supported_gemm_types(self) -> set[GemmType]:
+        return {GemmType.GROUPED}
+
+    @property
+    def compute_dtype(self) -> ComputeDtype:
+        return ComputeDtype.FP8
+
+
+@register_gemm_op
+class TorchFP8RowwiseGroupedLoop(GemmOpBase):
+    """
+    Baseline FP8 rowwise grouped GEMM: one torch._scaled_mm per group.
+    """
+
+    def __init__(self):
+        self.fast_accum = True
+
+    def quantize(self, x, w):
+        xq, wq, x_scale, w_scale = [], [], [], []
+        for xi, wi in zip(x, w):
+            xqi, xsi = quantize_fp8_row(xi)
+            wqi, wsi = quantize_fp8_row(wi)
+            xq.append(xqi)
+            wq.append(wqi.t())
+            x_scale.append(xsi.unsqueeze(1))
+            w_scale.append(wsi.unsqueeze(0))
+        return xq, wq, x_scale, w_scale
+
+    def compute(self, xq, wq, x_scale, w_scale):
+        return [
+            torch._scaled_mm(
+                xq[i],
+                wq[i],
+                bias=None,
+                out_dtype=torch.bfloat16,
+                scale_a=x_scale[i],
+                scale_b=w_scale[i],
+                scale_result=None,
+                use_fast_accum=self.fast_accum,
+            )
+            for i in range(len(xq))
+        ]
+
+    @property
+    def supported_accelerators(self) -> set[Accelerator]:
+        return set(Accelerator)
 
     @property
     def supported_gemm_types(self) -> set[GemmType]:

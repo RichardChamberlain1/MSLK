@@ -22,7 +22,7 @@ from mslk.moe import (
     silu_mul_quant,
     split_shuffling,
 )
-from triton.testing import do_bench, do_bench_cudagraph
+from triton.testing import do_bench_cudagraph
 
 # CUDA-graph timing over enough input copies that every call reads HBM.
 _COLD_OPTS = BenchOptions(cuda_graph=True, rotating_buffer=True)
@@ -53,23 +53,22 @@ def bench_scatter_add_along_first_dim_(op, M: int, N: int, K: int) -> None:
 
     indices_2d = indices_1d.to(torch.int64).unsqueeze(1).expand(-1, K)
 
-    test_dst = dst.clone()
-    ref_dst = dst.clone()
+    def fn(dst, src, indices_1d):
+        op(dst, src, indices_1d)
 
-    def fn():
-        op(test_dst, src, indices_1d)
-
-    def ref_fn():
-        ref_dst.scatter_add_(0, indices_2d, src)
+    def ref_fn(dst, src, indices_2d):
+        dst.scatter_add_(0, indices_2d, src)
 
     # Load src, load dst, store dst. x3.
     data_size_in_gigabytes = N * K * 2 * 3 / 1e9
 
-    time_in_us = triton.testing.do_bench(fn) * 1e3
+    time_in_us = cold_do_bench(fn, (dst.clone(), src, indices_1d), _COLD_OPTS) * 1e3
     time_in_second = time_in_us / 1e6
     gigabytes_per_second = data_size_in_gigabytes / time_in_second
 
-    ref_time_in_us = triton.testing.do_bench(ref_fn) * 1e3
+    ref_time_in_us = (
+        cold_do_bench(ref_fn, (dst.clone(), src, indices_2d), _COLD_OPTS) * 1e3
+    )
     ref_time_in_second = ref_time_in_us / 1e6
     ref_gigabytes_per_second = data_size_in_gigabytes / ref_time_in_second
 
@@ -95,7 +94,7 @@ def bench_gather_scale_dense_tokens(E: int, T: int, D: int, quantize: bool):
     token_indices = torch.randperm(T, device=_ACCELERATOR_TAG)
     scores = torch.rand((E, T), dtype=torch.bfloat16, device=_ACCELERATOR_TAG)
 
-    def torch_fn():
+    def torch_fn(x, token_indices, scores, expert_indices):
         shuffled_x = torch.index_select(x, dim=0, index=token_indices)
         shuffled_scores = torch.index_select(scores, dim=1, index=token_indices)
         shuffled_selected_scores = torch.gather(
@@ -104,17 +103,14 @@ def bench_gather_scale_dense_tokens(E: int, T: int, D: int, quantize: bool):
         ref_output = shuffled_x * shuffled_selected_scores.view(-1, 1)
         return ref_output
 
-    torch_fn()
+    torch_args = (x, token_indices, scores, expert_indices)
+    torch_fn(*torch_args)
 
     scores_TE = scores.transpose(0, 1).contiguous()
 
     mslk_fn = gather_scale_quant_dense_tokens if quantize else gather_scale_dense_tokens
-
-    def triton_fn():
-        test_output = mslk_fn(x, token_indices, expert_indices, scores_TE)
-        return test_output
-
-    triton_fn()
+    mslk_args = (x, token_indices, expert_indices, scores_TE)
+    mslk_fn(*mslk_args)
 
     # Run benchmark
     if quantize:
@@ -122,10 +118,10 @@ def bench_gather_scale_dense_tokens(E: int, T: int, D: int, quantize: bool):
     else:
         data_size_in_gigabytes = T * D * 4 / 1e9
 
-    mslk_time = do_bench(triton_fn, rep=1000) * 1e3
+    mslk_time = cold_do_bench(mslk_fn, mslk_args, _COLD_OPTS) * 1e3
     mslk_bw = data_size_in_gigabytes / (mslk_time / 1e6)
 
-    torch_time = do_bench(torch_fn, rep=1000) * 1e3
+    torch_time = cold_do_bench(torch_fn, torch_args, _COLD_OPTS) * 1e3
     torch_bw = data_size_in_gigabytes / (torch_time / 1e6)
     print(
         f"Benchmark gather_scale_dense_tokens({quantize=}), {E=:3d}, {T=:5d}, {D=:5d}, "
