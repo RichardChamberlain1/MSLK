@@ -33,6 +33,10 @@ Activation pre-split strategy (avoids LDS bank conflicts):
   launch using optimised PyTorch/HIP strided copies.  The kernel concatenates
   x_even and x_odd along K via tl.cat and issues a single fused tl.dot against
   the concatenated dequantised weights — one LDS staging pass instead of two.
+
+A weight that preshuffle_int4_mfma reordered for the FlyDSL kernel is read in
+place (W_REORDERED): the kernel walks K in the order its bytes are stored, and
+the wrapper splits X to match (int4_mfma_reordered.py).
 """
 
 import inspect
@@ -42,6 +46,8 @@ import torch
 import triton  # @manual
 import triton.language as tl  # @manual
 from triton import Config  # @manual
+
+from .int4_mfma_reordered import split_activations_by_nibble, weight_tile_offsets
 
 _TL_CAT_HAS_DIM = "dim" in inspect.signature(tl.cat).parameters
 
@@ -132,7 +138,7 @@ def _prune_configs(
 
 @triton.autotune(
     configs=_get_configs(),
-    key=["M", "N", "K2", "group_size"],
+    key=["M", "N", "K2", "group_size", "W_REORDERED"],
     prune_configs_by={"early_config_prune": _prune_configs},
 )
 @triton.heuristics(
@@ -146,9 +152,9 @@ def _prune_configs(
 )
 @triton.jit
 def _bf16i4_rowwise_kernel(
-    X_even_ptr,  # [M, K//2]  bfloat16 or FP8 — even K columns of activations
-    X_odd_ptr,  # [M, K//2]  bfloat16 or FP8 — odd  K columns of activations
-    W_ptr,  # [N, K//2]  int8 packed (lo nibble = even K, hi = odd K)
+    X_low_ptr,  # [M, K//2]  bfloat16 or FP8: the activation columns that meet the low nibbles
+    X_high_ptr,  # [M, K//2]  bfloat16 or FP8: those that meet the high nibbles
+    W_ptr,  # [N, K//2]  int8 packed, plain (lo nibble = even K, hi = odd K) or reordered
     Y_ptr,  # [SPLIT_K, M, N]  float32 workspace
     scale_ptr,  # [num_groups, N]
     zero_ptr,  # [num_groups, N]
@@ -158,7 +164,7 @@ def _bf16i4_rowwise_kernel(
     K2,  # K // 2
     group_size,  # original group_size over full K
     stride_xm,
-    stride_xk,  # strides for x_even / x_odd (same shape [M, K2])
+    stride_xk,  # strides for x_low / x_high (same shape [M, K2])
     stride_wn,
     stride_wk,
     stride_yz,  # stride of SPLIT_K dimension in workspace [SPLIT_K, M, N]
@@ -176,13 +182,16 @@ def _bf16i4_rowwise_kernel(
     GRID_MN: tl.constexpr,
     FUSE_DOT: tl.constexpr,
     HAS_X_SCALE: tl.constexpr,
+    W_REORDERED: tl.constexpr,  # W as preshuffle_int4_mfma leaves it (int4_mfma_reordered.py)
 ) -> None:
     """
     Computes Y[M, N] = X[M, K] @ dequant(W)[K, N].
 
-    X has been pre-split into x_even [M, K//2] (even K columns) and
-    x_odd [M, K//2] (odd K columns) by the Python wrapper.  Each kernel
-    iteration concatenates x_even and x_odd along K and issues a single
+    X has been pre-split by the Python wrapper into x_low [M, K//2] and
+    x_high [M, K//2], the columns that meet the low and the high nibbles of
+    the weight bytes: even and odd K on a plain weight, the logical byte
+    order of int4_mfma_reordered.py on a reordered one. Each kernel
+    iteration concatenates x_low and x_high along K and issues a single
     fused tl.dot against the concatenated dequantised weights.
 
     Constraint: 2 * BLOCK_K must divide group_size.
@@ -245,71 +254,74 @@ def _bf16i4_rowwise_kernel(
 
     # ---- prologue: issue loads for iteration 0 ----
     offs_k2 = k2_slice_start + tl.arange(0, BLOCK_K)
+    w_offsets = weight_tile_offsets(
+        offs_n, k2_slice_start, K2, stride_wn, stride_wk, W_REORDERED, BLOCK_K
+    )
     if EVEN_MN and EVEN_K:
-        x_even = tl.load(
-            X_even_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_low = tl.load(
+            X_low_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
         )
-        x_odd = tl.load(
-            X_odd_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_high = tl.load(
+            X_high_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
         )
         w_q = tl.load(
-            W_ptr + offs_n[:, None] * stride_wn + offs_k2[None, :] * stride_wk,
+            W_ptr + w_offsets,
         ).to(tl.int32)
     elif EVEN_MN:
         k_mask = offs_k2[None, :] < K2
-        x_even = tl.load(
-            X_even_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_low = tl.load(
+            X_low_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
             mask=k_mask,
             other=0.0,
         )
-        x_odd = tl.load(
-            X_odd_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_high = tl.load(
+            X_high_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
             mask=k_mask,
             other=0.0,
         )
         w_q = tl.load(
-            W_ptr + offs_n[:, None] * stride_wn + offs_k2[None, :] * stride_wk,
+            W_ptr + w_offsets,
             mask=k_mask,
             other=0,
         ).to(tl.int32)
     elif EVEN_K:
         xk_mask = offs_m[:, None] < M
         wk_mask = offs_n[:, None] < N
-        x_even = tl.load(
-            X_even_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_low = tl.load(
+            X_low_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
             mask=xk_mask,
             other=0.0,
         )
-        x_odd = tl.load(
-            X_odd_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_high = tl.load(
+            X_high_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
             mask=xk_mask,
             other=0.0,
         )
         w_q = tl.load(
-            W_ptr + offs_n[:, None] * stride_wn + offs_k2[None, :] * stride_wk,
+            W_ptr + w_offsets,
             mask=wk_mask,
             other=0,
         ).to(tl.int32)
     else:
         xk_mask = (offs_m[:, None] < M) & (offs_k2[None, :] < K2)
         wk_mask = (offs_n[:, None] < N) & (offs_k2[None, :] < K2)
-        x_even = tl.load(
-            X_even_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_low = tl.load(
+            X_low_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
             mask=xk_mask,
             other=0.0,
         )
-        x_odd = tl.load(
-            X_odd_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
+        x_high = tl.load(
+            X_high_ptr + offs_m[:, None] * stride_xm + offs_k2[None, :] * stride_xk,
             mask=xk_mask,
             other=0.0,
         )
         w_q = tl.load(
-            W_ptr + offs_n[:, None] * stride_wn + offs_k2[None, :] * stride_wk,
+            W_ptr + w_offsets,
             mask=wk_mask,
             other=0,
         ).to(tl.int32)
-    x_even = x_even.to(tl.bfloat16)
-    x_odd = x_odd.to(tl.bfloat16)
+    x_low = x_low.to(tl.bfloat16)
+    x_high = x_high.to(tl.bfloat16)
     group_idx = (k2_slice_start * 2) // group_size
     if EVEN_MN:
         s = tl.load(
@@ -345,82 +357,85 @@ def _bf16i4_rowwise_kernel(
         # Prefetch next iteration (clamp to last valid tile on final iteration)
         next_k2_start = tl.minimum(k2_start + BLOCK_K, k2_slice_end - BLOCK_K)
         next_offs_k2 = next_k2_start + tl.arange(0, BLOCK_K)
+        next_w_offsets = weight_tile_offsets(
+            offs_n, next_k2_start, K2, stride_wn, stride_wk, W_REORDERED, BLOCK_K
+        )
         if EVEN_MN and EVEN_K:
-            next_x_even = tl.load(
-                X_even_ptr
+            next_x_low = tl.load(
+                X_low_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
             )
-            next_x_odd = tl.load(
-                X_odd_ptr
+            next_x_high = tl.load(
+                X_high_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
             )
             next_w_q = tl.load(
-                W_ptr + offs_n[:, None] * stride_wn + next_offs_k2[None, :] * stride_wk,
+                W_ptr + next_w_offsets,
             ).to(tl.int32)
         elif EVEN_MN:
             next_k_mask = next_offs_k2[None, :] < K2
-            next_x_even = tl.load(
-                X_even_ptr
+            next_x_low = tl.load(
+                X_low_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
                 mask=next_k_mask,
                 other=0.0,
             )
-            next_x_odd = tl.load(
-                X_odd_ptr
+            next_x_high = tl.load(
+                X_high_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
                 mask=next_k_mask,
                 other=0.0,
             )
             next_w_q = tl.load(
-                W_ptr + offs_n[:, None] * stride_wn + next_offs_k2[None, :] * stride_wk,
+                W_ptr + next_w_offsets,
                 mask=next_k_mask,
                 other=0,
             ).to(tl.int32)
         elif EVEN_K:
             next_xk_mask = offs_m[:, None] < M
             next_wk_mask = offs_n[:, None] < N
-            next_x_even = tl.load(
-                X_even_ptr
+            next_x_low = tl.load(
+                X_low_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
                 mask=next_xk_mask,
                 other=0.0,
             )
-            next_x_odd = tl.load(
-                X_odd_ptr
+            next_x_high = tl.load(
+                X_high_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
                 mask=next_xk_mask,
                 other=0.0,
             )
             next_w_q = tl.load(
-                W_ptr + offs_n[:, None] * stride_wn + next_offs_k2[None, :] * stride_wk,
+                W_ptr + next_w_offsets,
                 mask=next_wk_mask,
                 other=0,
             ).to(tl.int32)
         else:
             next_xk_mask = (offs_m[:, None] < M) & (next_offs_k2[None, :] < K2)
             next_wk_mask = (offs_n[:, None] < N) & (next_offs_k2[None, :] < K2)
-            next_x_even = tl.load(
-                X_even_ptr
+            next_x_low = tl.load(
+                X_low_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
                 mask=next_xk_mask,
                 other=0.0,
             )
-            next_x_odd = tl.load(
-                X_odd_ptr
+            next_x_high = tl.load(
+                X_high_ptr
                 + offs_m[:, None] * stride_xm
                 + next_offs_k2[None, :] * stride_xk,
                 mask=next_xk_mask,
                 other=0.0,
             )
             next_w_q = tl.load(
-                W_ptr + offs_n[:, None] * stride_wn + next_offs_k2[None, :] * stride_wk,
+                W_ptr + next_w_offsets,
                 mask=next_wk_mask,
                 other=0,
             ).to(tl.int32)
@@ -444,13 +459,13 @@ def _bf16i4_rowwise_kernel(
 
         if HAS_X_SCALE:
             acc = tl.dot(
-                x_even,
+                x_low,
                 tl.trans(w_lo_dq.to(tl.bfloat16)),
                 acc,
                 out_dtype=tl.float32,
             )
             acc = tl.dot(
-                x_odd,
+                x_high,
                 tl.trans(w_hi_dq.to(tl.bfloat16)),
                 acc,
                 out_dtype=tl.float32,
@@ -458,7 +473,7 @@ def _bf16i4_rowwise_kernel(
         elif FUSE_DOT:
             # `dim` exists only on newer triton (guarded by FUSE_DOT/_TL_CAT_HAS_DIM);
             # the pinned stable stub lacks it, so Pyre flags the keyword.
-            x_fused = tl.cat(x_even, x_odd, dim=1)  # pyre-ignore[28]
+            x_fused = tl.cat(x_low, x_high, dim=1)  # pyre-ignore[28]
             w_fused = tl.cat(
                 w_lo_dq.to(tl.bfloat16),
                 w_hi_dq.to(tl.bfloat16),
@@ -467,24 +482,24 @@ def _bf16i4_rowwise_kernel(
             acc = tl.dot(x_fused, tl.trans(w_fused), acc, out_dtype=tl.float32)
         else:
             acc = tl.dot(
-                x_even,
+                x_low,
                 tl.trans(w_lo_dq.to(tl.bfloat16)),
                 acc,
                 out_dtype=tl.float32,
             )
             acc = tl.dot(
-                x_odd,
+                x_high,
                 tl.trans(w_hi_dq.to(tl.bfloat16)),
                 acc,
                 out_dtype=tl.float32,
             )
 
-        next_x_even = next_x_even.to(tl.bfloat16)
-        next_x_odd = next_x_odd.to(tl.bfloat16)
+        next_x_low = next_x_low.to(tl.bfloat16)
+        next_x_high = next_x_high.to(tl.bfloat16)
 
         # Rotate buffers
-        x_even = next_x_even
-        x_odd = next_x_odd
+        x_low = next_x_low
+        x_high = next_x_high
         w_q = next_w_q
         s = next_s
         z = next_z
@@ -571,6 +586,18 @@ def matmul_bf16i4_rowwise(
     Returns:
         Y : [..., N]  bfloat16
     """
+    return _matmul_bf16i4_rowwise(X, W, w_scale_group, w_zero_group, w_reordered=False)
+
+
+def _matmul_bf16i4_rowwise(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    w_scale_group: torch.Tensor,
+    w_zero_group: torch.Tensor,
+    w_reordered: bool,
+) -> torch.Tensor:
+    """matmul_bf16i4_rowwise on a plain W, or with w_reordered on a W that
+    preshuffle_int4_mfma reordered, read in place (int4_mfma_reordered.py)."""
     leading = X.shape[:-1]
     K = X.shape[-1]
     M = X.numel() // K
@@ -591,13 +618,23 @@ def matmul_bf16i4_rowwise(
         "common values are 64, 128, 256."
     )
 
+    if w_reordered:
+        assert N % 16 == 0 and K % 64 == 0, (
+            f"a reordered W needs N % 16 == 0 and K % 64 == 0, got N={N}, K={K}"
+        )
+        # The reordered addressing ignores W's strides: it assumes K/2-byte rows.
+        W = W.contiguous()
+
     X_2d = X.reshape(M, K)
 
-    # Split activations into even/odd K columns outside the kernel.
-    # .contiguous() issues an optimised HIP strided copy, which is far cheaper
-    # than the LDS bank-conflict path the kernel would take doing this internally.
-    x_even = X_2d[:, 0::2].contiguous()  # [M, K//2]
-    x_odd = X_2d[:, 1::2].contiguous()  # [M, K//2]
+    # Split activations into the columns that meet the low and the high nibbles
+    # outside the kernel. Strided copies are far cheaper than the LDS
+    # bank-conflict path the kernel would take doing this internally.
+    if w_reordered:
+        x_low, x_high = split_activations_by_nibble(X_2d)  # [M, K//2] each
+    else:
+        x_low = X_2d[:, 0::2].contiguous()  # [M, K//2], even K
+        x_high = X_2d[:, 1::2].contiguous()  # [M, K//2], odd K
 
     def grid(meta):
         return (
@@ -612,8 +649,8 @@ def matmul_bf16i4_rowwise(
     _dummy_x_scale = torch.empty(1, dtype=torch.float32, device=X.device)
 
     _bf16i4_rowwise_kernel[grid](
-        x_even,
-        x_odd,
+        x_low,
+        x_high,
         W,
         workspace,
         w_scale_group,
@@ -623,8 +660,8 @@ def matmul_bf16i4_rowwise(
         N,
         K2,
         group_size,
-        x_even.stride(0),
-        x_even.stride(1),
+        x_low.stride(0),
+        x_low.stride(1),
         W.stride(0),
         W.stride(1),
         M * N,
@@ -634,6 +671,7 @@ def matmul_bf16i4_rowwise(
         w_scale_group.stride(1),
         FUSE_DOT=_TL_CAT_HAS_DIM,
         HAS_X_SCALE=False,
+        W_REORDERED=w_reordered,
     )
 
     split_k = _bf16i4_rowwise_kernel.best_config.kwargs["SPLIT_K"]
@@ -674,6 +712,17 @@ def matmul_bf16i4_rowwise_batched(
     Returns:
         Y : [B, M, N]  bfloat16
     """
+    return _matmul_bf16i4_rowwise_batched(X, W, w_scale, w_zp, w_reordered=False)
+
+
+def _matmul_bf16i4_rowwise_batched(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_zp: torch.Tensor,
+    w_reordered: bool,
+) -> torch.Tensor:
+    """matmul_bf16i4_rowwise_batched on plain or, with w_reordered, reordered W."""
     B, M, K = X.shape
     _, N, _ = W.shape
     num_groups_total = w_scale.shape[0]
@@ -686,7 +735,7 @@ def matmul_bf16i4_rowwise_batched(
     for b in range(B):
         scale_b = w_scale[b * num_groups : (b + 1) * num_groups]
         zp_b = w_zp[b * num_groups : (b + 1) * num_groups]
-        outs.append(matmul_bf16i4_rowwise(X[b], W[b], scale_b, zp_b))
+        outs.append(_matmul_bf16i4_rowwise(X[b], W[b], scale_b, zp_b, w_reordered))
     return torch.stack(outs, dim=0)
 
 

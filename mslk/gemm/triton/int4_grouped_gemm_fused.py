@@ -15,8 +15,9 @@ following the pattern in fp8_groupwise_grouped_gemm.py.  No device-to-host
 sync is needed, so the wrapper captures cleanly inside a CUDA graph.
 
 Unlike the rowwise kernel, activations X are loaded directly from the
-interleaved [M_total, K] layout using stride-2 column access, avoiding
-the pre-split strided copies done in the Python wrapper.
+[M_total, K] layout, avoiding the pre-split strided copies done in the Python
+wrapper: stride-2 columns on a plain weight, the columns each logical byte
+meets on a weight that preshuffle_int4_mfma reordered (int4_mfma_reordered.py).
 
 Weight layout:
   WQ           : [G, N, K//2]        int8 — packed INT4
@@ -34,6 +35,8 @@ import torch
 import triton  # @manual
 import triton.language as tl  # @manual
 from triton import Config  # @manual
+
+from .int4_mfma_reordered import low_nibble_k_of_tile, weight_tile_offsets
 
 _TL_CAT_HAS_DIM = "dim" in inspect.signature(tl.cat).parameters
 
@@ -100,7 +103,7 @@ def _prune_grouped_configs(configs, named_args, **kwargs):
 
 @triton.autotune(
     configs=_get_grouped_configs(),
-    key=["G", "M_TOTAL", "N", "K2", "group_size"],
+    key=["G", "M_TOTAL", "N", "K2", "group_size", "W_REORDERED"],
     prune_configs_by={"early_config_prune": _prune_grouped_configs},
 )
 @triton.heuristics(
@@ -110,8 +113,8 @@ def _prune_grouped_configs(configs, named_args, **kwargs):
 )
 @triton.jit
 def _bf16i4_grouped_kernel(
-    X_ptr,  # [M_total, K]         bfloat16 — interleaved even/odd K columns
-    WQ_ptr,  # [G, N, K//2]        int8 packed (lo nibble = even K, hi = odd K)
+    X_ptr,  # [M_total, K]         bfloat16
+    WQ_ptr,  # [G, N, K//2]        int8 packed, plain (lo nibble = even K, hi = odd K) or reordered
     Y_ptr,  # [M_total, N]         bfloat16
     scale_ptr,  # [G, num_groups, N]
     zero_ptr,  # [G, num_groups, N]
@@ -135,6 +138,7 @@ def _bf16i4_grouped_kernel(
     BLOCK_K: tl.constexpr,
     EVEN_K: tl.constexpr,
     FUSE_DOT: tl.constexpr,
+    W_REORDERED: tl.constexpr,  # WQ as preshuffle_int4_mfma leaves it
 ) -> None:
     """
     Fused grouped BF16xINT4 GEMM.
@@ -142,8 +146,9 @@ def _bf16i4_grouped_kernel(
     Grid: (G, ceil(M_total / BLOCK_M), ceil(N / BLOCK_N)).
     Tiles whose pid_m falls outside their group's M are discarded early.
 
-    Activations are loaded from the interleaved [M_total, K] layout with
-    stride-2 column offsets (even col k2 -> X column 2*k2, odd -> 2*k2+1).
+    Activations are loaded from [M_total, K]: for weight byte k2, the column
+    its low nibble meets (2*k2 on a plain weight, low_nibble_k(k2) on a
+    reordered one) and the column its high nibble meets (+1 or +4).
 
     Constraint: 2 * BLOCK_K must divide group_size.
     """
@@ -175,32 +180,41 @@ def _bf16i4_grouped_kernel(
         k2_start = k2_idx * BLOCK_K
         offs_k2 = k2_start + tl.arange(0, BLOCK_K)
 
-        # X[m, 2*k] = even activations, X[m, 2*k+1] = odd activations
-        x_even_offs = offs_m_abs[:, None] * stride_xm + offs_k2[None, :] * 2
-        x_odd_offs = x_even_offs + 1
+        if W_REORDERED:
+            x_low_k = low_nibble_k_of_tile(k2_start, BLOCK_K)
+            x_high_k = x_low_k + 4
+        else:
+            x_low_k = offs_k2 * 2
+            x_high_k = x_low_k + 1
+        x_row_start = offs_m_abs[:, None] * stride_xm
+        x_low_offs = x_row_start + x_low_k[None, :]
+        x_high_offs = x_row_start + x_high_k[None, :]
+        w_offsets = weight_tile_offsets(
+            offs_n_g, k2_start, K2, stride_wn, stride_wk, W_REORDERED, BLOCK_K
+        )
 
         if EVEN_K:
             xm_mask = m_mask[:, None]
-            x_even = tl.load(X_ptr + x_even_offs, mask=xm_mask, other=0.0).to(
+            x_low = tl.load(X_ptr + x_low_offs, mask=xm_mask, other=0.0).to(tl.bfloat16)
+            x_high = tl.load(X_ptr + x_high_offs, mask=xm_mask, other=0.0).to(
                 tl.bfloat16
             )
-            x_odd = tl.load(X_ptr + x_odd_offs, mask=xm_mask, other=0.0).to(tl.bfloat16)
             w_q = tl.load(
-                W_g + offs_n_g[:, None] * stride_wn + offs_k2[None, :] * stride_wk,
+                W_g + w_offsets,
                 mask=n_mask[:, None],
                 other=0,
             ).to(tl.int32)
         else:
             k_mask = offs_k2[None, :] < K2
             xmk_mask = m_mask[:, None] & k_mask
-            x_even = tl.load(X_ptr + x_even_offs, mask=xmk_mask, other=0.0).to(
+            x_low = tl.load(X_ptr + x_low_offs, mask=xmk_mask, other=0.0).to(
                 tl.bfloat16
             )
-            x_odd = tl.load(X_ptr + x_odd_offs, mask=xmk_mask, other=0.0).to(
+            x_high = tl.load(X_ptr + x_high_offs, mask=xmk_mask, other=0.0).to(
                 tl.bfloat16
             )
             w_q = tl.load(
-                W_g + offs_n_g[:, None] * stride_wn + offs_k2[None, :] * stride_wk,
+                W_g + w_offsets,
                 mask=n_mask[:, None] & k_mask,
                 other=0,
             ).to(tl.int32)
@@ -227,7 +241,7 @@ def _bf16i4_grouped_kernel(
         if FUSE_DOT:
             # `dim` exists only on newer triton (guarded by FUSE_DOT/_TL_CAT_HAS_DIM);
             # the pinned stable stub lacks it, so Pyre flags the keyword.
-            x_fused = tl.cat(x_even, x_odd, dim=1)  # pyre-ignore[28]
+            x_fused = tl.cat(x_low, x_high, dim=1)  # pyre-ignore[28]
             w_fused = tl.cat(
                 w_lo_dq.to(tl.bfloat16),
                 w_hi_dq.to(tl.bfloat16),
@@ -236,13 +250,13 @@ def _bf16i4_grouped_kernel(
             acc = tl.dot(x_fused, tl.trans(w_fused), acc, out_dtype=tl.float32)
         else:
             acc = tl.dot(
-                x_even,
+                x_low,
                 tl.trans(w_lo_dq.to(tl.bfloat16)),
                 acc,
                 out_dtype=tl.float32,
             )
             acc = tl.dot(
-                x_odd,
+                x_high,
                 tl.trans(w_hi_dq.to(tl.bfloat16)),
                 acc,
                 out_dtype=tl.float32,
@@ -282,6 +296,21 @@ def matmul_bf16i4_rowwise_grouped_fused(
     Returns:
         Y : [M_total, N]  bfloat16
     """
+    return _matmul_bf16i4_rowwise_grouped_fused(
+        X, WQ, w_scale_group, w_zero_group, M_sizes, w_reordered=False
+    )
+
+
+def _matmul_bf16i4_rowwise_grouped_fused(
+    X: torch.Tensor,
+    WQ: torch.Tensor,
+    w_scale_group: torch.Tensor,
+    w_zero_group: torch.Tensor,
+    M_sizes: torch.Tensor,
+    w_reordered: bool,
+) -> torch.Tensor:
+    """matmul_bf16i4_rowwise_grouped_fused on plain or, with w_reordered,
+    reordered WQ."""
     G = WQ.shape[0]
     M_total = X.shape[0]
     N = WQ.shape[1]
@@ -294,6 +323,13 @@ def matmul_bf16i4_rowwise_grouped_fused(
     assert WQ.dtype == torch.int8, "WQ must be int8"
     assert X.is_contiguous(), "X must be contiguous"
     assert group_size % 64 == 0, f"group_size={group_size} must be divisible by 64"
+    if w_reordered:
+        assert N % 16 == 0 and K % 64 == 0, (
+            f"a reordered WQ needs N % 16 == 0 and K % 64 == 0, got N={N}, K={K}"
+        )
+        # The reordered addressing ignores WQ's row and byte strides: it
+        # assumes K/2-byte rows, packed back to back within each group.
+        WQ = WQ.contiguous()
 
     # M_sizes must be on device and int64 for pointer arithmetic in kernel
     if M_sizes.dtype != torch.int64:
@@ -345,6 +381,7 @@ def matmul_bf16i4_rowwise_grouped_fused(
         stride_sng=w_scale_group.stride(0),
         stride_sn=w_scale_group.stride(2),
         FUSE_DOT=_TL_CAT_HAS_DIM,
+        W_REORDERED=w_reordered,
     )
 
     return Y

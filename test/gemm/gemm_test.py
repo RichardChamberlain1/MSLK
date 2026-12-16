@@ -2397,8 +2397,8 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
     )
     def test_without_flydsl_the_shuffled_ops_run_triton(self, case: str) -> None:
         # A FlyDSL older than the minimum counts as absent. Then the _shuffled
-        # ops undo the reorder and run the Triton kernels that read plain
-        # weights, so they match those kernels on the plain weight exactly.
+        # ops run the Triton kernels on the reordered weight in place, which
+        # match those kernels on the plain weight up to the order of the K sum.
         from unittest import mock
 
         from mslk.gemm.triton.int4_gemm import (
@@ -2448,7 +2448,7 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             flydsl_module_lookup.cache_clear()
 
         y_triton = run_triton(x, wq, *triton_args)
-        torch.testing.assert_close(y, y_triton, atol=0, rtol=0)
+        torch.testing.assert_close(y, y_triton, atol=1e-3, rtol=1.6e-2)
 
     @parameterized.expand(
         [

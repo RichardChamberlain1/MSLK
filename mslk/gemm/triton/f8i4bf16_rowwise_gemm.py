@@ -141,6 +141,7 @@ def matmul_f8i4bf16_rowwise(
         w_scale.stride(1),
         FUSE_DOT=_TL_CAT_HAS_DIM,
         HAS_X_SCALE=True,
+        W_REORDERED=False,
     )
 
     split_k = _bf16i4_rowwise_kernel.best_config.kwargs["SPLIT_K"]

@@ -203,8 +203,8 @@ if torch.version.hip is not None:
         )
 
     # The _shuffled ops take the weights preshuffle_i4 reorders into the FlyDSL
-    # kernel's layout. The FlyDSL kernel reads them directly; the Triton
-    # backend undoes the reorder per call (mslk/gemm/triton/int4_shuffled_gemm.py).
+    # kernel's layout. The FlyDSL kernel and the Triton backend
+    # (mslk/gemm/triton/int4_shuffled_gemm.py) both read them in place.
     # bf16i4bf16_rowwise takes plain weights and stays on Triton
     # (mslk/gemm/triton/int4_gemm.py).
     for _bf16i4_op, _bf16i4_impl in (
