@@ -104,7 +104,10 @@ def make_int4_dequantizer(*, is_gfx950):
     Each weight is ``fma(q / 16, 16 * s, z)``, one f32 rounding of ``q * s + z``.
     The round to bf16 is to nearest on gfx950, with v_cvt_pk_bf16_f32, as the
     Triton kernel rounds. gfx942 has no such instruction and keeps the upper 16
-    bits, which rounds towards zero by up to one bf16 ULP.
+    bits, which rounds towards zero by up to one bf16 ULP; rounding to nearest
+    with integer operations measured 1.3x to 2x slower there. A NaN whose
+    payload lies only in the low 16 bits becomes inf; weights are NaN only when
+    the scale or zero is.
 
     Both conversions are emitted as LLVM operations, not through FlyDSL's
     inline-asm wrappers for the same instructions. LLVM does not look inside

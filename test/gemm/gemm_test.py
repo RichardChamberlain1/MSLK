@@ -2180,7 +2180,23 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
     def _dequantised_weight(
         self, wq: torch.Tensor, w_scale: torch.Tensor, w_zp: torch.Tensor
     ) -> torch.Tensor:
-        """[N, K] fp32 weights as the kernel builds them before the MFMA."""
+        """[N, K] weights as the kernel feeds them to the MFMA: rounded to bf16
+        as this arch rounds them, held in fp32."""
+        return self._round_to_bf16_as_kernel(
+            self._dequantised_weight_fp32(wq, w_scale, w_zp)
+        )
+
+    def _round_to_bf16_as_kernel(self, w_fp32: torch.Tensor) -> torch.Tensor:
+        """To nearest on gfx950; on gfx942 the upper 16 bits, towards zero."""
+        if self.arch == "gfx950":
+            return w_fp32.to(torch.bfloat16).float()
+        upper_16_bits = w_fp32.view(torch.int32) & ~0xFFFF
+        return upper_16_bits.view(torch.float32)
+
+    def _dequantised_weight_fp32(
+        self, wq: torch.Tensor, w_scale: torch.Tensor, w_zp: torch.Tensor
+    ) -> torch.Tensor:
+        """[N, K] fp32 weights q * s + z, before the round to bf16."""
         N, packed_k = wq.shape
         K = 2 * packed_k
         group_size = K // w_scale.shape[0]
@@ -2192,11 +2208,7 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         group_of_k = torch.arange(K, device=wq.device) // group_size
         scale_per_k = w_scale.float()[group_of_k].T
         zero_per_k = w_zp.float()[group_of_k].T
-        w_fp32 = signed_q * scale_per_k + zero_per_k
-        if self.arch == "gfx950":
-            return w_fp32.to(torch.bfloat16).float()
-        upper_16_bits = w_fp32.view(torch.int32) & ~0xFFFF
-        return upper_16_bits.view(torch.float32)
+        return signed_q * scale_per_k + zero_per_k
 
     def _assert_matches_dequantised(
         self,
@@ -2257,6 +2269,43 @@ class BF16Int4FlyDSLPlainTest(unittest.TestCase):
         self._assert_matches_dequantised(y_kernel, x, wq, w_scale, w_zp)
         y_op = torch.ops.mslk.bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
         torch.testing.assert_close(y_op, y_kernel, atol=0.0, rtol=0.0)
+
+    def test_rowwise_rounds_weights_as_documented(self) -> None:
+        """Row m of a one-hot x picks weight k = m, so each output is one bf16
+        weight, exact. bf16 scales and zeros make q * s exact in fp32, so the
+        reference's q * s + z rounds once, as the kernel's fma does."""
+        M, N, K = 16, 64, 128
+        _, wq, w_scale, w_zp = self._operands((M, K), N, 64, torch.bfloat16)
+        x = torch.eye(M, K, dtype=torch.bfloat16, device=self.device)
+        y = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+
+        picked_weights = self._dequantised_weight_fp32(wq, w_scale, w_zp)[:, :M].T
+        to_nearest = picked_weights.to(torch.bfloat16)
+        towards_zero = (picked_weights.view(torch.int32) & ~0xFFFF).view(torch.float32)
+        self.assertFalse(
+            torch.equal(to_nearest.float(), towards_zero),
+            "no weight rounds differently, so the test cannot tell the modes apart",
+        )
+        expected = self._round_to_bf16_as_kernel(picked_weights)
+        torch.testing.assert_close(y.float(), expected, atol=0.0, rtol=0.0)
+
+    @parameterized.expand(
+        [
+            # NaNs with payload in both halves of the fp32: a rounding add
+            # would carry these into the sign or wrap them to zero.
+            ("scale", -1),  # 0xFFFFFFFF
+            ("zero", 0x7FFFFFFF),
+        ]
+    )
+    def test_rowwise_nan_parameter_gives_nan(
+        self, parameter: str, nan_bits: int
+    ) -> None:
+        x, wq, w_scale, w_zp = self._operands((16, 128), 64, 64)
+        nan_target = w_scale if parameter == "scale" else w_zp
+        nan_target.view(torch.int32)[0, 0] = nan_bits
+        y = self.module.matmul_bf16i4bf16_rowwise(x, wq, w_scale, w_zp)
+        self.assertTrue(torch.isnan(y[:, 0]).all(), "column 0 should be NaN")
+        self.assertTrue(torch.isfinite(y[:, 1:]).all())
 
     @parameterized.expand([(K,) for K in (1088, 64, 192, 320)])
     def test_rowwise_k_not_whole_windows_goes_to_triton(self, K: int) -> None:
