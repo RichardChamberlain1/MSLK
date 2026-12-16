@@ -2007,17 +2007,23 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.device = "cuda"
         from mslk.gemm.flydsl.bf16i4_gemm import (
+            _compute_units,
             default_tile_config,
             launch,
             next_pow2,
             SCALE_DTYPES,
             shuffled_error,
+            unrolled_k_loop_measured_faster,
         )
         from mslk.quantize.shuffle import preshuffle_int4_mfma
 
         cls.arch = "gfx950" if is_gfx950() else "gfx942"
         cls.shuffled_error = staticmethod(shuffled_error)
         cls.default_tile_config = staticmethod(default_tile_config)
+        cls.compute_units = _compute_units()
+        cls.unrolled_k_loop_measured_faster = staticmethod(
+            unrolled_k_loop_measured_faster
+        )
         cls.launch = staticmethod(launch)
         cls.next_pow2 = staticmethod(next_pow2)
         cls.scale_dtypes = SCALE_DTYPES
@@ -2613,7 +2619,9 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
         if tile is not None and tile.get("roll_k") is False and self.arch == "gfx942":
             self.skipTest("the dispatch never picks the unrolled K loop on gfx942")
         if tile is None:
-            tile = self.default_tile_config(M, self.arch)
+            tile = self.default_tile_config(
+                self.next_pow2(M), N, 1, self.arch, self.compute_units
+            )
         x, _, wq, w_scale, w_zp = self._make_operands(
             (M, K), N, group_size, torch.float32
         )
@@ -2632,6 +2640,70 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             **tile,
         )
         self._check_against_dequantised(y, x, wq, w_scale, w_zp)
+
+    def test_unrolled_k_rule_counts_workgroups(self) -> None:
+        # Unrolled only on gfx950, at tile_m 256 and tile_k 64, once the grid
+        # has more workgroups than CUs.
+        compute_units = 256
+        cases = [
+            # (name, m_bucket, n, num_groups, arch, tile_n, tile_k, unrolled)
+            ("128_workgroups", 2048, 2048, 1, "gfx950", 128, 64, False),
+            ("512_workgroups", 1024, 16384, 1, "gfx950", 128, 64, True),
+            ("256_workgroups_equal_cus", 2048, 4096, 1, "gfx950", 128, 64, False),
+            ("groups_count", 2048, 2048, 4, "gfx950", 128, 64, True),
+            ("own_tile_n", 2048, 4096, 1, "gfx950", 64, 64, True),
+            ("gfx942", 4096, 16384, 1, "gfx942", 128, 64, False),
+            ("tile_k_128", 4096, 16384, 1, "gfx950", 128, 128, False),
+        ]
+        for name, m_bucket, n, num_groups, arch, tile_n, tile_k, unrolled in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    self.unrolled_k_loop_measured_faster(
+                        m_bucket, n, num_groups, arch, compute_units,
+                        256, tile_n, tile_k,
+                    ),
+                    unrolled,
+                )
+
+    @parameterized.expand(
+        [
+            ("half_k_window", 2048, 1024, 2112, 64),
+            ("partial_m_tile", 300, 2048, 4096, 128),
+        ]
+    )
+    def test_rolled_and_unrolled_k_loops_agree_bitwise(
+        self, name: str, M: int, N: int, K: int, group_size: int
+    ) -> None:
+        # The default picks the K loop from N, the group count and the CU
+        # count, so a call must give the same bits whichever loop it gets.
+        if self.arch == "gfx942":
+            self.skipTest("the dispatch never picks the unrolled K loop on gfx942")
+        x, _, wq, w_scale, w_zp = self._make_operands(
+            (M, K), N, group_size, torch.float32
+        )
+        w_reordered = self.reorder_weight(wq)
+        outputs = []
+        for roll_k in (True, False):
+            y = torch.empty((M, N), dtype=torch.bfloat16, device=self.device)
+            self.launch(
+                x,
+                w_reordered,
+                w_scale,
+                w_zp,
+                y,
+                self.next_pow2(M),
+                N,
+                K,
+                group_size,
+                self.scale_dtypes[w_scale.dtype],
+                tile_m=256,
+                tile_n=128,
+                tile_k=64,
+                roll_k=roll_k,
+            )
+            outputs.append(y)
+        rolled, unrolled = outputs
+        self.assertTrue(torch.equal(rolled, unrolled))
 
     # The gfx950 hazard of llvm/llvm-project#233970: a packed FP32 FMA, MUL or
     # ADD whose op_sel makes the low result read src1's high half reads 0 on
@@ -2652,20 +2724,23 @@ class BF16Int4FlyDSLROCmTests(unittest.TestCase):
             launch, next_pow2,
         )
 
+        n, k = 512, 1024
         # One 16-column block per wave, where pairing column blocks cannot
-        # apply, and every default tile.
+        # apply, and every default tile with both K loops, whichever the
+        # workgroup count would pick.
         tiles = [
             tile for tile in CANDIDATE_TILES
             if tile["tile_n"] // tile["waves_n"] == MFMA_TILE
         ]
         for m in (1, 16, 32, 64, 128, 256, 2048):
-            default = {
-                "waves_m": 1, "waves_n": 4, "waves_per_eu": 0,
-                **default_tile_config(m, "gfx950"),
-            }
-            if default not in tiles:
-                tiles.append(default)
-        n, k = 512, 1024
+            for roll_k in (True, False):
+                default = {
+                    "waves_m": 1, "waves_n": 4, "waves_per_eu": 0,
+                    **default_tile_config(m, n, 1, "gfx950", compute_units=1),
+                    "roll_k": roll_k,
+                }
+                if default not in tiles:
+                    tiles.append(default)
         compiled = 0
         for tile in tiles:
             for scale_dtype in (torch.bfloat16, torch.float32):

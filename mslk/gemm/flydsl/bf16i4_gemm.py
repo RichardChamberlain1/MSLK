@@ -16,7 +16,8 @@ error.
 
 Tile selection goes through mslk.flydsl.autotune, as for the grouped GEMM
 (grouped_dispatch.py): tuning runs only when MSLK_AUTOTUNE_ENABLE is set, and
-otherwise the default comes from ``default_tile_config``, which depends on M.
+otherwise the default comes from ``default_tile_config``, which depends on M,
+N, the group count and the GPU's CU count.
 
 Tensor contract (2D; the batched and grouped variants add a leading B or G
 to w, scale and zero, and the grouped one takes m_sizes [G], int64 or int32;
@@ -60,12 +61,13 @@ DECODE_TILE_K = 128
 LARGE_M_TILE_N = 128
 LARGE_M_TILE_K = 64
 
-# Where an unrolled K loop has been measured to beat a rolled one: tile_m 256,
-# tile_k 64, M from this value up, per architecture. On gfx950 unrolled ran
-# faster from M = 2048 at K = 2048 and 16384 and slower below; at
-# K = 8192 rolled won at every M, which autotune finds per shape. On gfx942
-# rolled was faster or level everywhere, so it has no entry.
-UNROLLED_K_LOOP_MIN_M = {"gfx950": 2048}
+# Architectures where an unrolled K loop can beat a rolled one, at tile_m 256,
+# tile_k 64. On gfx950 the unrolled loop fits in at most 256 VGPRs, so two
+# workgroups share a CU, while the rolled one needs more and runs one per CU.
+# That only pays once the grid has more workgroups than CUs; below that each
+# workgroup has a CU to itself and the rolled loop is as fast. On gfx942
+# rolled was faster or level everywhere.
+UNROLLED_K_LOOP_ARCHS = ("gfx950",)
 UNROLLED_K_LOOP_TILE_M = 256
 UNROLLED_K_LOOP_TILE_K = 64
 
@@ -111,8 +113,8 @@ _ROLLED_CANDIDATE_TILES = tuple(
 )
 # Unrolled twins only of the tile shape where unrolling has been measured to
 # win: an unrolled candidate's compile grows with K (over a minute at K = 16384),
-# so the sweep stays small. _prune keeps them only for the M and architecture
-# that unrolled_k_loop_measured_faster allows.
+# so the sweep stays small. _prune keeps them only for the grid size and
+# architecture that unrolled_k_loop_measured_faster allows.
 _UNROLLED_CANDIDATE_TILES = tuple(
     {**tile, "roll_k": False}
     for tile in _ROLLED_CANDIDATE_TILES
@@ -129,24 +131,41 @@ _prune_by_divisibility = prune_by_divisibility({"tile_n": "n", "tile_k": "k"})
 _KEY = ["m_bucket", "n", "k", "group_size", "scale_dtype", "num_groups", "layout"]
 
 
+def _workgroup_count(
+    m_bucket: int, n: int, num_groups: int, tile_m: int, tile_n: int
+) -> int:
+    """Workgroups a launch with this tile puts on the grid, counting every M
+    row of the bucket and every group."""
+    column_tiles = -(-n // tile_n)
+    row_tiles_per_group = -(-m_bucket // tile_m)
+    return column_tiles * row_tiles_per_group * num_groups
+
+
 def unrolled_k_loop_measured_faster(
-    m: int, arch: str, tile_m: int, tile_k: int
+    m_bucket: int,
+    n: int,
+    num_groups: int,
+    arch: str,
+    compute_units: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
 ) -> bool:
-    """True where an unrolled K loop has been measured to beat a rolled one.
+    """True where an unrolled K loop has been measured to beat a rolled one:
+    on an architecture in UNROLLED_K_LOOP_ARCHS, at tile_m 256 and tile_k 64,
+    when the grid has more workgroups than the GPU has CUs.
 
     Everywhere else the loop stays rolled: its code size does not grow with K,
-    and it compiles in about a second. The M bucket (next_pow2(M)), not
-    tile_m, decides, because M = 256 and M = 4096 share tile_m 256 but not the
-    faster loop. Both callers pass the bucket, so M from 1025 to 2047 counts as
-    2048.
+    and it compiles in about a second. The workgroup count takes the M bucket
+    (next_pow2(M)), not M, because the autotune key holds only the bucket and
+    the default and the prune must agree; M from 1025 to 2048 counts as 2048.
     """
-    min_m_for_unrolled = UNROLLED_K_LOOP_MIN_M.get(arch)
-    return (
-        min_m_for_unrolled is not None
-        and m >= min_m_for_unrolled
-        and tile_m == UNROLLED_K_LOOP_TILE_M
-        and tile_k == UNROLLED_K_LOOP_TILE_K
-    )
+    if arch not in UNROLLED_K_LOOP_ARCHS:
+        return False
+    if tile_m != UNROLLED_K_LOOP_TILE_M or tile_k != UNROLLED_K_LOOP_TILE_K:
+        return False
+    workgroups = _workgroup_count(m_bucket, n, num_groups, tile_m, tile_n)
+    return workgroups > compute_units
 
 
 def _prune(configs, named_args, **kwargs):
@@ -157,8 +176,8 @@ def _prune(configs, named_args, **kwargs):
     from mslk.flydsl.kernels.gemm.bf16i4_gemm import lds_bytes
 
     divisible = _prune_by_divisibility(configs, named_args, **kwargs)
-    m_bucket = named_args["m_bucket"]
     arch = _arch()
+    compute_units = _compute_units()
     capacity = lds_capacity_bytes(arch)
     kept = []
     for config in divisible:
@@ -166,18 +185,29 @@ def _prune(configs, named_args, **kwargs):
         if lds_bytes(tile["tile_m"], tile["tile_n"], tile["tile_k"]) > capacity:
             continue
         if tile["roll_k"] or unrolled_k_loop_measured_faster(
-            m_bucket, arch, tile["tile_m"], tile["tile_k"]
+            named_args["m_bucket"],
+            named_args["n"],
+            named_args["num_groups"],
+            arch,
+            compute_units,
+            tile["tile_m"],
+            tile["tile_n"],
+            tile["tile_k"],
         ):
             kept.append(config)
     return kept
 
 
-def default_tile_config(m: int, arch: str) -> dict:
-    """The untuned tile for M rows on ``arch``.
+def default_tile_config(
+    m: int, n: int, num_groups: int, arch: str, compute_units: int
+) -> dict:
+    """The untuned tile for M rows per group, N columns and ``num_groups``
+    groups on ``arch`` with ``compute_units`` CUs.
 
     Decode (M <= DECODE_MAX_M) uses tile_m = next_pow2(M) / 2, at least 16, so
     a call computes next_pow2(M) rows or 16, whichever is more (M = 65 computes
-    128); larger M uses the largest tile.
+    128); larger M uses the largest tile. The K loop is unrolled where
+    unrolled_k_loop_measured_faster says so.
     """
     rows = next_pow2(m)
     if rows <= DECODE_MAX_M:
@@ -186,7 +216,9 @@ def default_tile_config(m: int, arch: str) -> dict:
     else:
         tile_m = min(LARGEST_TILE_M, rows)
         tile_n, tile_k = LARGE_M_TILE_N, LARGE_M_TILE_K
-    unrolled = unrolled_k_loop_measured_faster(m, arch, tile_m, tile_k)
+    unrolled = unrolled_k_loop_measured_faster(
+        rows, n, num_groups, arch, compute_units, tile_m, tile_n, tile_k
+    )
     return {
         "tile_m": tile_m,
         "tile_n": tile_n,
@@ -204,6 +236,12 @@ def is_supported() -> bool:
 def _arch() -> str:
     """The current GPU's gfx target, without feature suffixes (gfx942:sramecc+ -> gfx942)."""
     return get_gfx_arch_name().split(":")[0]
+
+
+@functools.lru_cache(maxsize=1)
+def _compute_units() -> int:
+    """The current GPU's CU count; under a compute partition, the partition's."""
+    return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
 # Limits of the kernel's addressing.
@@ -377,8 +415,8 @@ def launch(
     equal slabs ("batched"), or groups packed along M with row counts in
     ``m_sizes`` ("sizes"). ``m_bucket`` (rows per group, rounded up to a power
     of two), ``n``, ``k``, ``group_size``, ``scale_dtype``, ``num_groups`` and
-    ``layout`` form the autotune key; ``m_bucket`` also selects the default
-    tile. The wave defaults (a 1x4 grid, occupancy left to the compiler) are
+    ``layout`` form the autotune key; ``m_bucket``, ``n`` and ``num_groups``
+    also select the default tile. The wave defaults (a 1x4 grid, occupancy left to the compiler) are
     what the untuned path runs; ``roll_k`` comes from the tile config.
     """
     from mslk.flydsl.kernels.gemm.bf16i4_gemm import compile_bf16i4_gemm
@@ -435,7 +473,9 @@ def launch(
 
 
 def _default_for_call(args) -> dict:
-    return default_tile_config(args["m_bucket"], _arch())
+    return default_tile_config(
+        args["m_bucket"], args["n"], args["num_groups"], _arch(), _compute_units()
+    )
 
 
 _tuned_launch = tunable(
