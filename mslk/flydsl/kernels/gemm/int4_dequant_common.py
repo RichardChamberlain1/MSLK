@@ -59,8 +59,12 @@ RawGroupParams = namedtuple("RawGroupParams", ["scale_bits", "zero_bits"])
 
 # 16 * scale overflows f32 for |scale| > (2 - 2^-23) * 2^123, about 2.13e37, and
 # a zero weight would then dequantize to 0 * inf = NaN. scale_x16 is clamped to
-# the largest finite f32: results are unchanged below that bound and, past it,
-# finite wherever q * s + z is. A NaN scale stays NaN.
+# the largest finite f32: results are unchanged below that bound; past it, zero
+# weights stay zero but other weights are wrong (q = 1, scale = 2^126 gives
+# 2^124), though finite wherever q * s + z is. int4_row_quantize_zp reaches that
+# bound only for a group whose weights span more than 3.2e38, nearly the largest
+# bf16, so the dequant keeps one FMA per weight rather than an overflow-safe
+# form with a second multiply. A NaN scale stays NaN.
 F32_MAX = 3.4028234663852886e38
 
 
