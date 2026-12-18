@@ -262,6 +262,24 @@ def _addressing_plan(total_M, N, K, G, elem_bytes, layout, tile_m):
     return group_based_b, row_basing
 
 
+def _compile_launcher(*, waves_per_eu, **kwargs):
+    """The kernel factory with the settings every caller here shares.
+
+    Both the launch below and the native export go through this, so a kernel
+    exported for native callers is built exactly as the Python path builds it.
+    """
+    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm import compile_fp8_grouped_gemm
+
+    return compile_fp8_grouped_gemm(
+        scale_block_k=SCALE_BLOCK,
+        scale_block_n=SCALE_BLOCK,
+        out_dtype="bf16",
+        # 0 means the compiler picks.
+        waves_per_eu=None if waves_per_eu <= 0 else waves_per_eu,
+        **kwargs,
+    )
+
+
 def launch(
     XQ,
     WQ,
@@ -310,7 +328,6 @@ def launch(
     problem shape of its tile config and variant flags. The divisibility the
     factory would check at compile time is then checked here, per call.
     """
-    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm import compile_fp8_grouped_gemm
     from mslk.flydsl.kernels.gemm.fp8_grouped_gemm_common import check_problem_shape
 
     total_M, K = XQ.shape
@@ -352,7 +369,7 @@ def launch(
             k_padding=k_padding,
             n_padding=n_padding,
         )
-    launcher = compile_fp8_grouped_gemm(
+    launcher = _compile_launcher(
         n=None if runtime_shape else N,
         k=None if runtime_shape else K,
         num_groups=None if runtime_shape else G,
@@ -361,16 +378,12 @@ def launch(
         tile_k=tile_k,
         waves_m=waves_m,
         waves_n=waves_n,
-        scale_block_k=SCALE_BLOCK,
-        scale_block_n=SCALE_BLOCK,
-        out_dtype="bf16",
+        waves_per_eu=waves_per_eu,
         in_dtype=in_dtype,
         b_preshuffled=b_preshuffled,
         scaling=scaling,
         layout=layout,
         roll_k=roll_k,
-        # 0 means the compiler picks.
-        waves_per_eu=None if waves_per_eu <= 0 else waves_per_eu,
         # Compile the tail-masked variant only when K stops mid-tile, so shapes
         # that divide keep the cheaper unmasked loads. This mirrors how CK picks
         # between its KPadding and Default specialisations on the host.
@@ -494,3 +507,139 @@ def dispatch(
         in_dtype,
         runtime_shape=runtime_shape,
     )
+
+
+# Kernels exported ahead of time for callers with no Python: mslk/flydsl/aot.py
+# builds them into the native library when MSLK_FLYDSL_NATIVE is on, and
+# csrc/flydsl_native/ serves them through mslk_fp8_rowwise_grouped_mm. N, K and
+# the group count are runtime values there, so a variant is not a shape but one
+# compiled form of the kernel: its layout, tile, and the padding and addressing
+# the problem needs. The native library launches the first variant that serves
+# a problem, and reports the problem unsupported when none does.
+NATIVE_ARCHS = ("gfx950",)
+
+NATIVE_VARIANTS = tuple(
+    {
+        "layout": "offsets",
+        **DEFAULT_TILE,
+        "k_padding": k_padding,
+        "n_padding": False,
+        "group_based_b": False,
+        "row_basing": "whole",
+    }
+    for k_padding in (False, True)
+)
+
+
+def _native_placeholders(layout):
+    """CPU tensors standing in for the launcher's operands at export time.
+
+    The export depends only on each operand's dtype and rank, so the sizes are
+    arbitrary; they avoid 1, which a tracer may treat as a broadcast dimension.
+    """
+    if layout != "offsets":
+        raise NotImplementedError(f"no native export for layout {layout!r}")
+    M, N, K, G = 16, 32, 64, 2
+    return (
+        torch.empty(M, N, dtype=torch.bfloat16),
+        torch.empty(M, K, dtype=torch.int8),
+        torch.empty(G, N, K, dtype=torch.int8),
+        torch.empty(M, dtype=torch.float32),
+        torch.empty(G, N, dtype=torch.float32),
+        torch.empty(G, dtype=torch.int32),
+        M,
+        N,
+        K,
+        G,
+        1,
+        # The stream: FlyDSL takes None at compile time, and the export's call
+        # takes the caller's stream instead.
+        None,
+    )
+
+
+def _export_native(variant, out_dir, symbol):
+    import flydsl.compiler as flyc
+
+    launcher = _compile_launcher(
+        n=None,
+        k=None,
+        num_groups=None,
+        in_dtype="fp8",
+        b_preshuffled=False,
+        scaling="row",
+        roll_k=True,
+        **variant,
+    )
+    compiled = flyc.compile(launcher, *_native_placeholders(variant["layout"]))
+    compiled.export_to_c(out_dir, symbol)
+
+
+def _native_label(variant):
+    """The variant's part of its exported name, e.g. offsets_t128x128x128_w1x4_e2_kpad.
+
+    t is the tile, w the wave grid and e the waves-per-EU target; the padding
+    and addressing forms are named only where they differ from the default.
+    """
+    v = variant
+    label = (
+        f"{v['layout']}_t{v['tile_m']}x{v['tile_n']}x{v['tile_k']}"
+        f"_w{v['waves_m']}x{v['waves_n']}_e{v['waves_per_eu']}"
+    )
+    if v["k_padding"]:
+        label += "_kpad"
+    if v["n_padding"]:
+        label += "_npad"
+    if v["group_based_b"]:
+        label += "_bgroup"
+    if v["row_basing"] != "whole":
+        label += f"_rows{v['row_basing']}"
+    return label
+
+
+def _native_row(variant, arch, symbol):
+    """The variant's row in the C++ table; see fp8_rowwise_grouped_mm_variants.h."""
+    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm_common import (
+        ELEM_BYTES,
+        K_LOAD_BYTES,
+        N_STORE_ELEMS,
+    )
+
+    v = variant
+    # The finest K and N each variant can end on, as check_problem_shape has it.
+    k_align = K_LOAD_BYTES // ELEM_BYTES["fp8"] if v["k_padding"] else v["tile_k"]
+    n_align = N_STORE_ELEMS if v["n_padding"] else v["tile_n"]
+    launch = (
+        f"launch_{v['layout']}(&{symbol}_call, &{symbol}__module_init, "
+        f"&{symbol}__module_load, l)"
+    )
+    fields = {
+        "arch": f'"{arch}"',
+        "layout": f"Layout::{v['layout']}",
+        "tile_m": v["tile_m"],
+        "tile_n": v["tile_n"],
+        "tile_k": v["tile_k"],
+        "k_padding": str(v["k_padding"]).lower(),
+        "n_padding": str(v["n_padding"]).lower(),
+        "k_align": k_align,
+        "n_align": n_align,
+        "group_based_b": str(v["group_based_b"]).lower(),
+        "row_basing": f"RowBasing::{v['row_basing']}",
+        "launch": f"[](const Launch& l) {{ return {launch}; }}",
+    }
+    return "{" + ", ".join(f".{name} = {value}" for name, value in fields.items()) + "}"
+
+
+def native_ops():
+    from mslk.flydsl.aot import NativeOp
+
+    return [
+        NativeOp(
+            name="fp8_rowwise_grouped_mm",
+            archs=NATIVE_ARCHS,
+            variants=NATIVE_VARIANTS,
+            label=_native_label,
+            export=_export_native,
+            row=_native_row,
+        )
+    ]
