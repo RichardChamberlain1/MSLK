@@ -51,6 +51,7 @@ jobs:
       BUILD_TARGET: ${{ matrix.build-target }}
       BUILD_VARIANT: rocm
       BUILD_ROCM_VERSION: ${{ matrix.rocm-version }}
+      MSLK_FLYDSL_NATIVE: "1"
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(inputs.matrix) }}
@@ -133,4 +134,16 @@ jobs:
       with:
         name: mslk_${{ matrix.build-target }}_${{ matrix.host-machine.arch }}_${{ matrix.compiler }}_py${{ matrix.python-version }}_rocm${{ matrix.rocm-version }}.whl
         path: dist/*.whl
+        if-no-files-found: error
+
+    - name: Package the Native FlyDSL Library
+      run: . $PRELUDE; package_flydsl_native $BUILD_ENV
+
+    - name: Upload the Native FlyDSL Library as GHA Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: mslk_flydsl_native_${{ matrix.build-target }}_${{ matrix.host-machine.arch }}_${{ matrix.compiler }}_py${{ matrix.python-version }}_rocm${{ matrix.rocm-version }}
+        path: |
+          dist/mslk_flydsl_native.tar.gz
+          dist/mslk_flydsl_native_test
         if-no-files-found: error
