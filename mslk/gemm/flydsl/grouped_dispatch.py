@@ -420,8 +420,74 @@ def launch(
 _launch_blockscale = tunable(
     configs=BLOCKSCALE_TILES, default=DEFAULT_TILE, key=_KEY, prune=_PRUNE
 )(launch)
+
+
+def rowwise_tile(XQ, WQ, m_sizes, layout, b_preshuffled):
+    """The untuned tile for a rowwise problem: rowwise_grouped_tiles' choice for
+    the torch-native layouts on plain weights, which the native library makes the
+    same way, and DEFAULT_TILE otherwise.
+
+    The table's tile gives way to its DEFAULT where the problem needs an operand
+    based per group or per tile, the only tile the native library builds those
+    forms in, and where the GPU's LDS cannot hold it.
+    """
+    from flydsl.runtime.device import get_rocm_arch
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+
+    if b_preshuffled or layout not in tiles.LAYOUTS:
+        return DEFAULT_TILE
+    total_M, K = XQ.shape
+    G, N = _group_and_n(WQ, m_sizes, layout)
+    name = tiles.choose(layout, *tiles.per_group(layout, total_M, N, K, G))
+    tile = tiles.TILES[name]
+    group_based_b, row_basing = _addressing_plan(
+        total_M, N, K, G, XQ.element_size(), layout, tile["tile_m"]
+    )
+    if group_based_b or row_basing != "whole" or not tile_fits(tile, get_rocm_arch()):
+        return tiles.TILES[tiles.DEFAULT]
+    return tile
+
+
+def tile_fits(tile, arch):
+    """Whether the plain-B kernel's LDS staging for ``tile`` fits on ``arch``."""
+    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm_common import (
+        validate_lds_budget_plain,
+    )
+
+    try:
+        validate_lds_budget_plain(
+            tile_m=tile["tile_m"],
+            tile_n=tile["tile_n"],
+            tile_k=tile["tile_k"],
+            arch=arch,
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def _rowwise_default(
+    XQ,
+    WQ,
+    x_scale,
+    w_scale,
+    m_sizes,
+    out,
+    m_bucket,
+    n,
+    k,
+    g,
+    b_preshuffled,
+    scaling,
+    layout="sizes",
+    *args,
+    **kwargs,
+):
+    return rowwise_tile(XQ, WQ, m_sizes, layout, b_preshuffled)
+
+
 _launch_rowwise = tunable(
-    configs=ROWWISE_TILES, default=DEFAULT_TILE, key=_KEY, prune=_PRUNE
+    configs=ROWWISE_TILES, default=_rowwise_default, key=_KEY, prune=_PRUNE
 )(launch)
 _launch_unscaled = tunable(
     configs=UNSCALED_TILES, default=UNSCALED_DEFAULT_TILE, key=_KEY, prune=_PRUNE

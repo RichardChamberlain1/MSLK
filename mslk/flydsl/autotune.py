@@ -108,7 +108,7 @@ def _with_hints(launch_fn):
 def tunable(
     *,
     configs: Sequence[Mapping[str, Any]],
-    default: Mapping[str, Any],
+    default: Mapping[str, Any] | Callable[..., Mapping[str, Any]],
     key: Sequence[str],
     prune: Callable[..., list] | None = None,
     returns: str = "out",
@@ -117,6 +117,9 @@ def tunable(
 
     The wrapped function takes the tuning parameters as keyword-only arguments
     and everything the cache key needs as ordinary arguments.
+
+    ``default`` is the tuning kwargs to use untuned, or a function of the
+    call's arguments returning them.
 
     ``returns`` names the output argument. FlyDSL's autotuner discards the tuned
     function's return value, so on the tuned path the wrapper hands back that
@@ -150,7 +153,8 @@ def tunable(
         def call(*args, **kwargs):
             if not autotune_enabled(default=False):
                 log_not_autotuned(launch_fn.__qualname__)
-                return launch_fn(*args, **kwargs, **dict(default))
+                chosen = default(*args, **kwargs) if callable(default) else default
+                return launch_fn(*args, **kwargs, **dict(chosen))
             _tuner()(*args, **kwargs)
             bound = signature.bind_partial(*args, **kwargs)
             bound.apply_defaults()
