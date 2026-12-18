@@ -228,6 +228,91 @@ if(mslk_ck_tile_built)
 endif()
 
 ################################################################################
+# FlyDSL Kernels for Native Callers
+################################################################################
+
+# Exports FlyDSL kernels ahead of time into a static library that needs only
+# the HIP runtime, and serves mslk.so's C++ entry points for those ops from it,
+# with CK as the fallback. Building it needs FlyDSL in the Python environment;
+# running it does not.
+option(MSLK_FLYDSL_NATIVE
+  "Serve native callers of the FlyDSL-backed ops with exported FlyDSL kernels"
+  OFF)
+
+if(MSLK_FLYDSL_NATIVE AND MSLK_BUILD_VARIANT STREQUAL BUILD_VARIANT_ROCM)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+  set(mslk_flydsl_native_dir ${CMAKE_BINARY_DIR}/flydsl_native)
+  # The export is redone whenever a kernel or the export itself changes.
+  file(GLOB_RECURSE mslk_flydsl_native_py CONFIGURE_DEPENDS
+    ${MSLK}/mslk/flydsl/*.py
+    ${MSLK}/mslk/gemm/flydsl/*.py)
+
+  add_custom_command(
+    OUTPUT
+      ${mslk_flydsl_native_dir}/flydsl_kernels.o
+      ${mslk_flydsl_native_dir}/flydsl_native_variants.cpp
+      ${mslk_flydsl_native_dir}/manifest.json
+    COMMAND ${CMAKE_COMMAND} -E env
+      MSLK_PYTHON_ONLY=1
+      ROCM_PATH=${ROCM_PATH}
+      ${Python3_EXECUTABLE} -m mslk.flydsl.aot
+        --native-out ${mslk_flydsl_native_dir}
+        --archs "${PYTORCH_ROCM_ARCH}"
+        --llvm-bin ${ROCM_PATH}/llvm/bin
+        --rocm-version ${HIP_VERSION}
+    DEPENDS ${mslk_flydsl_native_py}
+    # Run from the source tree, so that the export compiles the kernels this
+    # build is of rather than any installed copy of MSLK.
+    WORKING_DIRECTORY ${MSLK}
+    COMMENT "Exporting FlyDSL kernels for native callers"
+    VERBATIM)
+
+  add_library(mslk_flydsl_native STATIC
+    ${MSLK}/csrc/flydsl_native/fp8_rowwise_grouped_mm.cpp
+    ${mslk_flydsl_native_dir}/flydsl_native_variants.cpp
+    ${mslk_flydsl_native_dir}/flydsl_kernels.o)
+
+  # Kept private: mslk's own sources take MSLK's headers from the HIPified
+  # copy, which an include path to the originals would shadow.
+  set(mslk_flydsl_native_includes ${MSLK}/include ${ROCM_PATH}/include)
+  target_include_directories(mslk_flydsl_native PRIVATE
+    ${mslk_flydsl_native_includes}
+    ${MSLK}/csrc/flydsl_native
+    ${mslk_flydsl_native_dir}/kernels)
+
+  target_compile_definitions(mslk_flydsl_native PRIVATE __HIP_PLATFORM_AMD__)
+
+  # Hidden symbols keep each copy of the library to itself: PyTorch and MSLK
+  # can each link one into a shared library loaded by the same process.
+  set_target_properties(mslk_flydsl_native PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    POSITION_INDEPENDENT_CODE ON)
+
+  target_link_libraries(mslk_flydsl_native INTERFACE
+    ${MSLK_HIP_HCC_LIBRARIES}
+    -pthread
+    ${CMAKE_DL_LIBS})
+
+  target_link_libraries(mslk PRIVATE mslk_flydsl_native)
+  target_compile_definitions(mslk PRIVATE MSLK_FLYDSL_NATIVE)
+
+  # Calls the library with no Python or PyTorch in the process. Not installed:
+  # run it from the build directory.
+  add_executable(mslk_flydsl_native_test
+    ${MSLK}/test/flydsl_native/fp8_rowwise_grouped_mm_test.cpp)
+  target_include_directories(mslk_flydsl_native_test PRIVATE
+    ${mslk_flydsl_native_includes})
+  target_compile_definitions(mslk_flydsl_native_test PRIVATE
+    __HIP_PLATFORM_AMD__)
+  target_link_libraries(mslk_flydsl_native_test PRIVATE mslk_flydsl_native)
+  set_target_properties(mslk_flydsl_native_test PROPERTIES CXX_STANDARD 20)
+endif()
+
+################################################################################
 # Install Shared Library and Python Files
 ################################################################################
 

@@ -41,6 +41,15 @@
 
 #include <mslk/utils/utils.h>
 
+#if defined(MSLK_FLYDSL_NATIVE)
+#include <mutex>
+#include <string_view>
+
+#include <ATen/hip/HIPContext.h>
+#include <c10/util/Logging.h>
+#include <mslk/gemm/gemm_c.h>
+#endif
+
 namespace mslk::gemm {
 namespace {
 
@@ -728,6 +737,126 @@ void validate_inputs_common(
   TORCH_CHECK(w_scale.dtype() == at::kFloat, "Scales must be float32.");
 }
 
+#if defined(MSLK_FLYDSL_NATIVE)
+// Which implementation serves f8f8bf16_rowwise_grouped_mm, as
+// MSLK_GROUPED_MM_BACKEND chooses: "auto", the default, runs the exported
+// FlyDSL kernels where one serves the problem and CK where none does; "flydsl"
+// raises instead of running CK; "ck" runs CK only.
+enum class GroupedMmBackend { Auto, FlyDSL, CK };
+
+GroupedMmBackend grouped_mm_backend() {
+  const char* value = std::getenv("MSLK_GROUPED_MM_BACKEND");
+  const std::string_view backend = value == nullptr ? "" : value;
+  if (backend.empty() || backend == "auto") {
+    return GroupedMmBackend::Auto;
+  }
+  if (backend == "flydsl") {
+    return GroupedMmBackend::FlyDSL;
+  }
+  TORCH_CHECK(
+      backend == "ck",
+      "MSLK_GROUPED_MM_BACKEND must be auto, flydsl or ck, got '",
+      backend,
+      "'.");
+  return GroupedMmBackend::CK;
+}
+
+// Runs the problem on an exported FlyDSL kernel, through the plain-C entry
+// point that native callers without PyTorch use. Returns false, having
+// launched nothing, where CK is to run it instead. The caller has checked the
+// operands as CK requires them; this adds the one check CK lacks.
+bool f8f8bf16_rowwise_grouped_mm_flydsl(
+    const at::Tensor& XQ,
+    const at::Tensor& WQ,
+    const at::Tensor& x_scale,
+    const at::Tensor& w_scale,
+    const std::optional<at::Tensor>& offsets,
+    at::Tensor& out,
+    GroupedGemmInputType inputType,
+    int64_t G,
+    int64_t M,
+    int64_t N,
+    int64_t K) {
+  // Both backends read the operands' bytes in the GPU's native FP8 format, so
+  // any other dtype would be computed with, not rejected, and the results
+  // would be wrong. CK never checked this.
+  const std::string_view arch =
+      at::cuda::getCurrentDeviceProperties()->gcnArchName;
+  const at::ScalarType native_fp8 = arch.starts_with("gfx94")
+      ? at::kFloat8_e4m3fnuz
+      : at::kFloat8_e4m3fn;
+  TORCH_CHECK(
+      XQ.scalar_type() == native_fp8,
+      "XQ and WQ must be ",
+      native_fp8,
+      " on ",
+      arch.substr(0, arch.find(':')),
+      ", got ",
+      XQ.scalar_type(),
+      ".");
+
+  const GroupedMmBackend backend = grouped_mm_backend();
+  if (backend == GroupedMmBackend::CK) {
+    static std::once_flag logged;
+    std::call_once(logged, [] {
+      LOG(INFO) << "f8f8bf16_rowwise_grouped_mm is running CK, as "
+                   "MSLK_GROUPED_MM_BACKEND=ck asks. CK is planned for "
+                   "deprecation in MSLK; prefer the FlyDSL kernels.";
+    });
+    return false;
+  }
+
+  const mslk_grouped_layout layout = [&] {
+    switch (inputType) {
+      case GroupedGemmInputType::_2D3D:
+        return MSLK_GROUPED_2D3D;
+      case GroupedGemmInputType::_3D3D:
+        return MSLK_GROUPED_3D3D;
+      case GroupedGemmInputType::_3D2D:
+        return MSLK_GROUPED_3D2D;
+      case GroupedGemmInputType::_2D2D:
+        break;
+    }
+    return MSLK_GROUPED_2D2D;
+  }();
+  const mslk_fp8_rowwise_grouped_mm_args args{
+      .layout = layout,
+      .G = G,
+      .M = M,
+      .N = N,
+      .K = K,
+      .xq = XQ.data_ptr(),
+      .wq = WQ.data_ptr(),
+      .x_scale = x_scale.data_ptr<float>(),
+      .w_scale = w_scale.data_ptr<float>(),
+      .offsets =
+          offsets.has_value() ? offsets->data_ptr<int32_t>() : nullptr,
+      .out = out.data_ptr(),
+  };
+  const int32_t status = mslk_fp8_rowwise_grouped_mm(
+      &args, at::cuda::getCurrentHIPStream().stream());
+  if (status == MSLK_STATUS_SUCCESS) {
+    return true;
+  }
+  TORCH_CHECK(
+      status == MSLK_STATUS_UNSUPPORTED,
+      "FlyDSL rowwise grouped GEMM failed with status ",
+      status,
+      ".");
+  TORCH_CHECK(
+      backend != GroupedMmBackend::FlyDSL,
+      "MSLK_GROUPED_MM_BACKEND=flydsl, but no FlyDSL kernel in this build "
+      "serves this problem (",
+      arch.substr(0, arch.find(':')),
+      ", XQ ",
+      XQ.sizes(),
+      ", WQ ",
+      WQ.sizes(),
+      "). Set it to auto to let CK run it.");
+  return false;
+}
+#endif
+
 } // namespace
 
 
@@ -962,6 +1091,13 @@ at::Tensor f8f8bf16_rowwise_grouped_mm(
   if (isGfx1250()) {
     return f8f8bf16RowwiseGroupedMmMi45x(
         XQ, WQ, x_scale, w_scale, offsets, out, *inputType, G);
+  }
+#endif
+
+#if defined(MSLK_FLYDSL_NATIVE)
+  if (f8f8bf16_rowwise_grouped_mm_flydsl(
+          XQ, WQ, x_scale, w_scale, offsets, out, *inputType, G, M, N, K)) {
+    return out;
   }
 #endif
 

@@ -96,6 +96,13 @@ TORCH_LIBRARY_FRAGMENT(mslk, m) {
       "_f8f8f16_rowwise_ck(Tensor XQ, Tensor WQ, Tensor x_scale, Tensor w_scale, Tensor? bias=None, bool use_fast_accum=True) -> Tensor");
   m.def(
       "_f8f8bf16_rowwise_batched_ck(Tensor XQ, Tensor WQ, Tensor x_scale, Tensor w_scale, Tensor? bias=None, bool use_fast_accum=True, Tensor(a!)? output=None) -> Tensor");
+#ifdef MSLK_FLYDSL_NATIVE
+  // The C++ f8f8bf16_rowwise_grouped_mm that native callers link against,
+  // which this build serves with exported FlyDSL kernels and CK as the
+  // fallback. The public op is served from Python instead.
+  m.def(
+      "_f8f8bf16_rowwise_grouped_mm_native(Tensor XQ, Tensor WQ, Tensor x_scale, Tensor w_scale, Tensor? offsets, Tensor(a!) output) -> Tensor");
+#endif
   // Sibling of f8f8bf16_groupwise_grouped taking weights already swizzled into
   // the MFMA B layout; schema only on ROCm, implemented by the same FlyDSL
   // module via torch.library.impl at Python import time.
@@ -183,6 +190,9 @@ TORCH_LIBRARY_IMPL(mslk, CUDA, m) {
   m.impl("_f8f8bf16_rowwise_out_ck", f8f8bf16_rowwise_out);
   m.impl("_f8f8f16_rowwise_ck", f8f8f16_rowwise);
   m.impl("_f8f8bf16_rowwise_batched_ck", f8f8bf16_rowwise_batched);
+#ifdef MSLK_FLYDSL_NATIVE
+  m.impl("_f8f8bf16_rowwise_grouped_mm_native", f8f8bf16_rowwise_grouped_mm);
+#endif
 #ifdef MSLK_ENABLE_MI45X_ATEN_GROUPED_GEMM_FALLBACK
   m.impl("f8f8bf16_rowwise_grouped_mm", f8f8bf16_rowwise_grouped_mm);
 #endif
