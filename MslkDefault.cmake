@@ -18,6 +18,20 @@ glob_files_nohip(mslk_cpp_source_files_cpu
 glob_files_nohip(mslk_cpp_source_files_gpu
   ${MSLK_SRC_DIR}/csrc/moe/*.cu)
 
+# Exports FlyDSL kernels ahead of time into a static library that needs only
+# the HIP runtime, and serves mslk.so's C++ entry points for those ops from it,
+# with CK as the fallback; see "FlyDSL Kernels for Native Callers" below.
+# Building it needs FlyDSL in the Python environment; running it does not.
+option(MSLK_FLYDSL_NATIVE
+  "Serve native callers of the FlyDSL-backed ops with exported FlyDSL kernels"
+  OFF)
+
+if(MSLK_FLYDSL_NATIVE AND MSLK_BUILD_VARIANT STREQUAL BUILD_VARIANT_ROCM)
+  # The at::Tensor side of the native ops, which the CK implementations call.
+  list(APPEND mslk_cpp_source_files_cpu
+    ${MSLK_SRC_DIR}/csrc/flydsl_native/fp8_rowwise_grouped_mm_torch.cpp)
+endif()
+
 # Include FB-internal sources into the build
 if(BUILD_FB_CODE
   AND (MSLK_BUILD_VARIANT STREQUAL BUILD_VARIANT_CUDA)
@@ -231,14 +245,6 @@ endif()
 # FlyDSL Kernels for Native Callers
 ################################################################################
 
-# Exports FlyDSL kernels ahead of time into a static library that needs only
-# the HIP runtime, and serves mslk.so's C++ entry points for those ops from it,
-# with CK as the fallback. Building it needs FlyDSL in the Python environment;
-# running it does not.
-option(MSLK_FLYDSL_NATIVE
-  "Serve native callers of the FlyDSL-backed ops with exported FlyDSL kernels"
-  OFF)
-
 if(MSLK_FLYDSL_NATIVE AND MSLK_BUILD_VARIANT STREQUAL BUILD_VARIANT_ROCM)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -300,16 +306,37 @@ if(MSLK_FLYDSL_NATIVE AND MSLK_BUILD_VARIANT STREQUAL BUILD_VARIANT_ROCM)
   target_link_libraries(mslk PRIVATE mslk_flydsl_native)
   target_compile_definitions(mslk PRIVATE MSLK_FLYDSL_NATIVE)
 
-  # Calls the library with no Python or PyTorch in the process. Not installed:
-  # run it from the build directory.
-  add_executable(mslk_flydsl_native_test
-    ${MSLK}/test/flydsl_native/fp8_rowwise_grouped_mm_test.cpp)
-  target_include_directories(mslk_flydsl_native_test PRIVATE
-    ${mslk_flydsl_native_includes})
-  target_compile_definitions(mslk_flydsl_native_test PRIVATE
-    __HIP_PLATFORM_AMD__)
-  target_link_libraries(mslk_flydsl_native_test PRIVATE mslk_flydsl_native)
-  set_target_properties(mslk_flydsl_native_test PROPERTIES CXX_STANDARD 20)
+  # The native library on its own, for builds that take it in place of MSLK's
+  # CK sources, PyTorch's among them: `cmake --install <build> --component
+  # flydsl_native --prefix <dir>`. The plain-C API needs the library and
+  # gemm_c.h only. The at::Tensor wrapper comes as source, to be compiled
+  # against the consumer's PyTorch with MSLK_FLYDSL_NATIVE_STANDALONE defined,
+  # which makes it define mslk::gemm::f8f8bf16_rowwise_grouped_mm. Not part of
+  # the default install.
+  install(
+    TARGETS mslk_flydsl_native
+    ARCHIVE DESTINATION lib
+    COMPONENT flydsl_native
+    EXCLUDE_FROM_ALL)
+  install(
+    FILES
+      ${MSLK}/include/mslk/gemm/gemm_c.h
+      ${MSLK}/include/mslk/gemm/gemm_torch.h
+    DESTINATION include/mslk/gemm
+    COMPONENT flydsl_native
+    EXCLUDE_FROM_ALL)
+  install(
+    FILES
+      ${MSLK}/csrc/flydsl_native/fp8_rowwise_grouped_mm_torch.h
+      ${MSLK}/csrc/flydsl_native/fp8_rowwise_grouped_mm_torch.cpp
+    DESTINATION src
+    COMPONENT flydsl_native
+    EXCLUDE_FROM_ALL)
+  install(
+    FILES ${mslk_flydsl_native_dir}/manifest.json
+    DESTINATION .
+    COMPONENT flydsl_native
+    EXCLUDE_FROM_ALL)
 endif()
 
 ################################################################################

@@ -171,23 +171,26 @@ class NativeOp:
     generated table includes ``<name>_variants.h`` and defines ``variants()``
     in namespace ``mslk::flydsl_native::<name>``.
 
-    ``variants`` are dicts of the op's own choosing, each one exported kernel.
-    ``label(variant)`` names one by what tells it apart from the others, as a
-    C identifier fragment; the exported symbol is
+    ``variants(arch)`` lists the kernels to export for ``arch``, as dicts of the
+    op's own choosing. ``label(variant)`` names one by what tells it apart from
+    the others, as a C identifier fragment; the exported symbol is
     ``mslk_flydsl_<name>_<arch>_<label>``, so two variants with one label are
     rejected as the same kernel exported twice.
     ``export(variant, out_dir, symbol)`` compiles one, for the architecture in
     ``FLYDSL_GPU_ARCH``, and writes ``<symbol>.o`` and ``<symbol>.h`` with
     ``export_to_c``. ``row(variant, arch, symbol)`` returns its entry in the C++
-    table, an initializer of the header's ``Variant``.
+    table, an initializer of the header's ``Variant``. ``tables()`` returns any
+    further C++ definitions the op's header declares, written into its namespace
+    once.
     """
 
     name: str
     archs: Sequence[str]
-    variants: Sequence[Dict[str, Any]]
+    variants: Callable[[str], Sequence[Dict[str, Any]]]
     label: Callable[[Dict[str, Any]], str]
     export: Callable[[Dict[str, Any], str, str], None]
     row: Callable[[Dict[str, Any], str, str], str]
+    tables: Callable[[], str] = lambda: ""
 
 
 @contextmanager
@@ -214,17 +217,17 @@ def collect_native_ops() -> List[Tuple[str, NativeOp]]:
     ]
 
 
-def _native_symbol(op: NativeOp, arch: str, index: int) -> str:
-    return f"mslk_flydsl_{op.name}_{arch}_{op.label(op.variants[index])}"
+def _native_symbol(op: NativeOp, arch: str, variant: Dict[str, Any]) -> str:
+    return f"mslk_flydsl_{op.name}_{arch}_{op.label(variant)}"
 
 
 def _export_native_one(
-    module_path: str, op_name: str, index: int, out_dir: str, symbol: str
+    module_path: str, op_name: str, arch: str, index: int, out_dir: str, symbol: str
 ) -> None:
     """Worker: export one variant, for the architecture the pool was made for."""
     for op in importlib.import_module(module_path).native_ops():
         if op.name == op_name:
-            op.export(op.variants[index], out_dir, symbol)
+            op.export(op.variants(arch)[index], out_dir, symbol)
             return
     raise KeyError(f"{module_path} declares no native op {op_name!r}")
 
@@ -313,6 +316,9 @@ def _variant_table(
             for arch, variant, symbol in exported[op.name]
         ]
         lines += ["", f"namespace mslk::flydsl_native::{op.name} {{", ""]
+        tables = op.tables()
+        if tables:
+            lines += [tables, ""]
         if rows:
             lines += [
                 "std::span<const Variant> variants() {",
@@ -395,14 +401,14 @@ def export_native(
     errors: List[str] = []
     for arch in archs:
         jobs = [
-            (op, index, _native_symbol(op, arch, index))
+            (op, index, variant, _native_symbol(op, arch, variant))
             for op in ops
             if arch in op.archs
-            for index in range(len(op.variants))
+            for index, variant in enumerate(op.variants(arch))
         ]
         if not jobs:
             continue
-        symbols = [symbol for _, _, symbol in jobs]
+        symbols = [symbol for _, _, _, symbol in jobs]
         duplicates = sorted({sym for sym in symbols if symbols.count(sym) > 1})
         if duplicates:
             raise ValueError(
@@ -429,22 +435,23 @@ def export_native(
                         _export_native_one,
                         module_of[op.name],
                         op.name,
+                        arch,
                         index,
                         kernels_dir,
                         symbol,
-                    ): (op, index, symbol)
-                    for op, index, symbol in jobs
+                    ): (variant, symbol)
+                    for op, index, variant, symbol in jobs
                 }
                 for future in as_completed(futures):
-                    op, index, symbol = futures[future]
+                    variant, symbol = futures[future]
                     try:
                         future.result()
                     except Exception as e:
-                        errors.append(f"{symbol} {op.variants[index]}: {e}")
+                        errors.append(f"{symbol} {variant}: {e}")
         # Table order is declaration order, which is the order the native
         # library tries the variants in.
-        for op, index, symbol in jobs:
-            exported[op.name].append((arch, op.variants[index], symbol))
+        for op, _, variant, symbol in jobs:
+            exported[op.name].append((arch, variant, symbol))
 
     if errors:
         raise RuntimeError(

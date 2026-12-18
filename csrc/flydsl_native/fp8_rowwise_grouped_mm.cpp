@@ -12,7 +12,9 @@
 // has to stay in step with it.
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -133,66 +135,174 @@ int64_t num_m_tiles(Layout layout, int64_t M, int64_t G, int64_t tile_m) {
   return 0;
 }
 
-bool serves(
-    const Variant& v,
+// rowwise_grouped_tiles.per_group: one group's rows, columns and contraction,
+// from the kernel's extents.
+struct GroupShape {
+  int64_t m;
+  int64_t n;
+  int64_t k;
+};
+
+GroupShape per_group(Layout layout, int64_t M, int64_t N, int64_t K, int64_t G) {
+  G = std::max<int64_t>(G, 1);
+  switch (layout) {
+    case Layout::k_offsets:
+      return {M, N, K / G};
+    case Layout::n_offsets:
+      return {M / G, N / G, K};
+    case Layout::offsets:
+    case Layout::batched:
+      break;
+  }
+  return {M / G, N, K};
+}
+
+int64_t next_pow2(int64_t x) {
+  int64_t p = 1;
+  while (p < x) {
+    p *= 2;
+  }
+  return p;
+}
+
+// rowwise_grouped_tiles.choose: the table's tile for one group's shape.
+int32_t choose_tile(Layout layout, const GroupShape& g) {
+  const int64_t m_bucket = next_pow2(std::max<int64_t>(g.m, 1));
+  for (const ExactTile& e : exact_tiles()) {
+    if (e.layout == layout && e.m_bucket == m_bucket && e.n == g.n &&
+        e.k == g.k) {
+      return e.tile;
+    }
+  }
+  // The nearest row bucket of the layout by ratio, the smaller on a tie.
+  const BucketTile* nearest = nullptr;
+  auto distance = [&](int64_t b) {
+    return std::abs(
+        static_cast<int>(std::bit_width(static_cast<uint64_t>(b))) -
+        static_cast<int>(std::bit_width(static_cast<uint64_t>(m_bucket))));
+  };
+  for (const BucketTile& b : bucket_tiles()) {
+    if (b.layout != layout) {
+      continue;
+    }
+    if (nearest == nullptr || distance(b.m_bucket) < distance(nearest->m_bucket) ||
+        (distance(b.m_bucket) == distance(nearest->m_bucket) &&
+         b.m_bucket < nearest->m_bucket)) {
+      nearest = &b;
+    }
+  }
+  return nearest != nullptr ? nearest->tile : default_tile();
+}
+
+// The exported variant of tile `tile` that serves the problem as the Python
+// launch would compile it, or null.
+const Variant* find_variant(
+    std::string_view arch,
+    Layout layout,
+    int32_t tile,
+    const Addressing& plan,
+    const Launch& l) {
+  const Tile& t = tiles()[tile];
+  const bool k_padding = l.K % t.tile_k != 0;
+  // A group's column end is a runtime value when the groups divide N, so that
+  // layout is always masked along N.
+  const bool n_padding = l.N % t.tile_n != 0 || layout == Layout::n_offsets;
+  for (const Variant& v : variants()) {
+    if (arch == v.arch && v.layout == layout && v.tile == tile &&
+        v.k_padding == k_padding && v.n_padding == n_padding &&
+        v.group_based_b == plan.group_based_b &&
+        v.row_basing == plan.row_basing && l.K % v.k_align == 0 &&
+        l.N % v.n_align == 0) {
+      return &v;
+    }
+  }
+  return nullptr;
+}
+
+// The variant to launch, chosen as grouped_dispatch.rowwise_tile chooses the
+// Python path's tile: the table's tile, or its default where the problem needs
+// an operand based per group or per tile, or where the table's tile is not
+// built for this GPU. Null where nothing serves the problem.
+const Variant* choose_variant(
     std::string_view arch,
     Layout layout,
     const Launch& l) {
-  if (arch != v.arch || layout != v.layout) {
-    return false;
+  int32_t tile = choose_tile(layout, per_group(layout, l.M, l.N, l.K, l.G));
+  Addressing plan =
+      addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
+  if (!plan.reachable || plan.group_based_b ||
+      plan.row_basing != RowBasing::whole) {
+    tile = default_tile();
+    plan = addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
   }
-  // A variant that masks a partial tile could serve a whole one too, but more
-  // slowly, so each problem takes the form that matches it exactly.
-  if ((l.K % v.tile_k != 0) != v.k_padding ||
-      (l.N % v.tile_n != 0) != v.n_padding) {
-    return false;
+  if (!plan.reachable) {
+    return nullptr;
   }
-  if (l.K % v.k_align != 0 || l.N % v.n_align != 0) {
-    return false;
+  const Variant* v = find_variant(arch, layout, tile, plan, l);
+  if (v == nullptr && tile != default_tile()) {
+    tile = default_tile();
+    plan = addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
+    v = plan.reachable ? find_variant(arch, layout, tile, plan, l) : nullptr;
   }
-  const Addressing plan = addressing_plan(layout, l.M, l.N, l.K, l.G, v.tile_m);
-  return plan.reachable && plan.group_based_b == v.group_based_b &&
-      plan.row_basing == v.row_basing;
+  return v;
 }
 
 int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
   if (args.G < 0 || args.M < 0 || args.N < 0 || args.K < 0) {
     return MSLK_STATUS_INVALID_ARGUMENT;
   }
+  // The kernel's layout, its extents (A's rows, B's output columns, the
+  // contraction) and the output's element count, from the API's.
   Layout layout;
+  int64_t M = args.M;
+  int64_t out_elems;
   switch (args.layout) {
     case MSLK_GROUPED_2D3D:
       layout = Layout::offsets;
+      out_elems = args.M * args.N;
       break;
     case MSLK_GROUPED_3D3D:
+      layout = Layout::batched;
+      M = args.G * args.M;
+      out_elems = args.G * args.M * args.N;
+      break;
     case MSLK_GROUPED_3D2D:
+      layout = Layout::n_offsets;
+      M = args.G * args.M;
+      out_elems = args.M * args.N;
+      break;
     case MSLK_GROUPED_2D2D:
-      // No kernels are exported for these layouts yet.
-      return MSLK_STATUS_UNSUPPORTED;
+      layout = Layout::k_offsets;
+      out_elems = args.G * args.M * args.N;
+      break;
     default:
       return MSLK_STATUS_INVALID_ARGUMENT;
   }
+  const bool has_offsets = layout != Layout::batched;
+  if ((args.offsets != nullptr) != has_offsets && args.G > 0) {
+    return MSLK_STATUS_INVALID_ARGUMENT;
+  }
 
-  if (args.M == 0 || args.N == 0) {
+  if (out_elems == 0) {
     return MSLK_STATUS_SUCCESS;
   }
   if (args.out == nullptr) {
     return MSLK_STATUS_INVALID_ARGUMENT;
   }
-  if (args.K == 0 || args.G == 0) {
+  if (M == 0 || args.N == 0 || args.K == 0 || args.G == 0) {
     // Nothing to contract, or no group to take any row: every output is an
     // empty sum. The kernel would not launch, so write the zeros here.
-    const size_t bytes = static_cast<size_t>(args.M) * args.N * 2;
+    const size_t bytes = static_cast<size_t>(out_elems) * 2;
     return hipMemsetAsync(args.out, 0, bytes, stream) == hipSuccess
         ? MSLK_STATUS_SUCCESS
         : MSLK_STATUS_LAUNCH_FAILED;
   }
   if (args.xq == nullptr || args.wq == nullptr || args.x_scale == nullptr ||
-      args.w_scale == nullptr || args.offsets == nullptr) {
+      args.w_scale == nullptr) {
     return MSLK_STATUS_INVALID_ARGUMENT;
   }
   // The launcher takes each extent as an int32.
-  if (args.M > kInt32Max || args.N > kInt32Max || args.K > kInt32Max ||
+  if (M > kInt32Max || args.N > kInt32Max || args.K > kInt32Max ||
       args.G > kInt32Max) {
     return MSLK_STATUS_UNSUPPORTED;
   }
@@ -210,26 +320,24 @@ int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
       .x_scale = args.x_scale,
       .w_scale = args.w_scale,
       .group_meta = args.offsets,
-      .M = static_cast<int32_t>(args.M),
+      .M = static_cast<int32_t>(M),
       .N = static_cast<int32_t>(args.N),
       .K = static_cast<int32_t>(args.K),
       .G = static_cast<int32_t>(args.G),
       .num_m_tiles = 0,
       .stream = stream,
   };
-  for (const Variant& v : variants()) {
-    if (!serves(v, arch, layout, launch)) {
-      continue;
-    }
-    const int64_t m_tiles = num_m_tiles(layout, args.M, args.G, v.tile_m);
-    if (m_tiles > kInt32Max) {
-      continue;
-    }
-    launch.num_m_tiles = static_cast<int32_t>(m_tiles);
-    return v.launch(launch) == 0 ? MSLK_STATUS_SUCCESS
-                                 : MSLK_STATUS_LAUNCH_FAILED;
+  const Variant* v = choose_variant(arch, layout, launch);
+  if (v == nullptr) {
+    return MSLK_STATUS_UNSUPPORTED;
   }
-  return MSLK_STATUS_UNSUPPORTED;
+  const int64_t m_tiles = num_m_tiles(layout, M, args.G, v->tile_m);
+  if (m_tiles > kInt32Max) {
+    return MSLK_STATUS_UNSUPPORTED;
+  }
+  launch.num_m_tiles = static_cast<int32_t>(m_tiles);
+  return v->launch(launch) == 0 ? MSLK_STATUS_SUCCESS
+                                : MSLK_STATUS_LAUNCH_FAILED;
 }
 
 } // namespace

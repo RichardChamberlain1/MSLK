@@ -46,9 +46,37 @@ struct Launch {
   hipStream_t stream;
 };
 
+// A tile the kernel is built in, as rowwise_grouped_tiles.TILES lists it.
+struct Tile {
+  int32_t tile_m;
+  int32_t tile_n;
+  int32_t tile_k;
+  int32_t waves_m;
+  int32_t waves_n;
+  int32_t waves_per_eu;
+};
+
+// rowwise_grouped_tiles' table, keyed per group: rows rounded up to a power of
+// two, and the columns and contraction one group sees. Tiles are indices into
+// tiles().
+struct ExactTile {
+  Layout layout;
+  int64_t m_bucket;
+  int64_t n;
+  int64_t k;
+  int32_t tile;
+};
+struct BucketTile {
+  Layout layout;
+  int64_t m_bucket;
+  int32_t tile;
+};
+
 struct Variant {
   const char* arch;
   Layout layout;
+  // Index into tiles(); tile_m, tile_n and tile_k repeat that tile's.
+  int32_t tile;
   int32_t tile_m;
   int32_t tile_n;
   int32_t tile_k;
@@ -64,8 +92,12 @@ struct Variant {
   int32_t (*launch)(const Launch&);
 };
 
-// The variants in the order they are tried. Defined in the generated table.
+// Defined in the generated table.
 std::span<const Variant> variants();
+std::span<const Tile> tiles();
+int32_t default_tile();
+std::span<const ExactTile> exact_tiles();
+std::span<const BucketTile> bucket_tiles();
 
 // The statuses an export's launch returns before its kernel is ready to run
 // on the current GPU, as the export's header defines them
@@ -125,26 +157,70 @@ L dense_layout(Extents... extents) {
   return layout;
 }
 
-// Launches an export of the "offsets" layout: groups packed along M, A
-// [M, K], B [G, N, K], one A scale per row and one B scale per group column,
-// cumulative group ends in group_meta. `call` is the export's _call, from
-// whose type the layout argument types come; `module_init` and `module_load`
-// are its lifecycle functions.
+// The kernel's launcher signature, which every layout's export shares: out,
+// A, B, A scales, B scales and group metadata, each a data pointer and its
+// layout argument, then M, N, K, the group count and the grid's M extent, then
+// the stream. The layout argument types come from each export's own header.
 template <typename D, typename A, typename B, typename SA, typename SB, typename GM>
-int32_t launch_offsets(
-    int32_t (*call)(
-        void*, const D*, void*, const A*, void*, const B*, void*, const SA*,
-        void*, const SB*, void*, const GM*, int32_t, int32_t, int32_t, int32_t,
-        int32_t, void*),
+using ExportCall = int32_t (*)(
+    void*, const D*, void*, const A*, void*, const B*, void*, const SA*, void*,
+    const SB*, void*, const GM*, int32_t, int32_t, int32_t, int32_t, int32_t,
+    void*);
+
+// Launches an export with each operand's extents as
+// mslk/gemm/flydsl/fp8_rowwise_grouped_gemm.py passes them for its layout.
+// M, N and K are the kernel's: A's rows, B's output columns (the total where
+// the groups divide N) and the contraction (the total where they divide K).
+// `call` is the export's _call; `module_init` and `module_load` its lifecycle
+// functions.
+template <
+    Layout layout,
+    typename D,
+    typename A,
+    typename B,
+    typename SA,
+    typename SB,
+    typename GM>
+int32_t launch_layout(
+    ExportCall<D, A, B, SA, SB, GM> call,
     int32_t (*module_init)(),
     int32_t (*module_load)(int32_t),
     const Launch& l) {
-  const D d = dense_layout<D>(l.M, l.N);
-  const A a = dense_layout<A>(l.M, l.K);
-  const B b = dense_layout<B>(l.G, l.N, l.K);
-  const SA sa = dense_layout<SA>(l.M);
-  const SB sb = dense_layout<SB>(l.G, l.N);
-  const GM gm = dense_layout<GM>(l.G);
+  const int64_t M = l.M, N = l.N, K = l.K, G = l.G;
+  // Rows of one group's slab, where the groups own slabs of A.
+  const int64_t slab_m = M / G;
+  D d;
+  A a;
+  B b;
+  SA sa;
+  SB sb;
+  GM gm = dense_layout<GM>(G);
+  if constexpr (layout == Layout::offsets) {
+    d = dense_layout<D>(M, N);
+    a = dense_layout<A>(M, K);
+    b = dense_layout<B>(G, N, K);
+    sa = dense_layout<SA>(M);
+    sb = dense_layout<SB>(G, N);
+  } else if constexpr (layout == Layout::batched) {
+    d = dense_layout<D>(M, N);
+    a = dense_layout<A>(M, K);
+    b = dense_layout<B>(G, N, K);
+    sa = dense_layout<SA>(G, slab_m);
+    sb = dense_layout<SB>(G, N);
+  } else if constexpr (layout == Layout::n_offsets) {
+    d = dense_layout<D>(slab_m, N);
+    a = dense_layout<A>(M, K);
+    b = dense_layout<B>(N, K);
+    sa = dense_layout<SA>(G, slab_m);
+    sb = dense_layout<SB>(N);
+  } else {
+    static_assert(layout == Layout::k_offsets);
+    d = dense_layout<D>(G * M, N);
+    a = dense_layout<A>(M, K);
+    b = dense_layout<B>(N, K);
+    sa = dense_layout<SA>(G * M);
+    sb = dense_layout<SB>(G * N);
+  }
   // The export's arguments are mutable pointers whatever the kernel does with
   // them; it only reads the inputs.
   return launch_loading(module_init, module_load, [&] {
