@@ -110,12 +110,17 @@ LAYOUTS = ("sizes", "offsets", "padded", "batched", "n_offsets", "k_offsets")
 CSHUFFLE_NLANE = 32
 
 
+def _dim_tag(value):
+    """A dimension's part of the kernel name: its value, or "dyn" at runtime."""
+    return "dyn" if value is None else str(value)
+
+
 @functools.lru_cache(maxsize=128)
 def compile_fp8_grouped_gemm(
     *,
-    n: int,
-    k: int,
-    num_groups: int,
+    n: int | None,
+    k: int | None,
+    num_groups: int | None,
     tile_m: int = 128,
     tile_n: int = 128,
     tile_k: int = 128,
@@ -141,9 +146,20 @@ def compile_fp8_grouped_gemm(
     none; ``in_dtype`` and ``scaling`` select between them.
 
     Args:
-        n: N dimension (output columns per group)
-        k: K dimension (reduction dimension)
-        num_groups: Number of groups (experts)
+        n: N dimension (output columns per group), or None to take it at
+            runtime from the launcher's ``i32_n``.
+        k: K dimension (reduction dimension), or None to take it at runtime
+            from ``i32_k``. A runtime K rolls the K loop, its trip count no
+            longer being known when the kernel is traced.
+        num_groups: Number of groups (experts), or None to take it at runtime
+            from ``i32_num_groups``.
+
+            Fixing a dimension at compile time folds it into loop trip counts
+            and addresses, which suits a JIT that compiles per weight shape.
+            Leaving it None yields one kernel for every value of it, which is
+            what an ahead-of-time build that cannot know the shapes needs. The
+            host then owns the divisibility checks the factory would otherwise
+            make; see `check_problem_shape`.
         tile_m: M tile size (default 128)
         tile_n: N tile size (default 128)
         tile_k: K tile size (default 128)
@@ -284,6 +300,14 @@ def compile_fp8_grouped_gemm(
         # boundary, which validate_params checks below.
         n_padding = True
 
+    if k is None:
+        if b_preshuffled:
+            # The rolled ping-pong loop peels its last one or two tiles by
+            # the parity of the tile count, which a runtime K leaves unknown.
+            raise ValueError("a runtime k is supported with plain B only")
+        # Only a rolled loop can run a trip count that is not known at trace
+        # time.
+        roll_k = True
     # The wave grid has to cut the tile into whole 16x16 MFMA tiles, since a
     # wave's accumulators are counted in them and cannot straddle a boundary.
     if waves_m < 1 or waves_n < 1:
@@ -418,7 +442,7 @@ def compile_fp8_grouped_gemm(
     _gbb = "_gbb" if group_based_b else ""
     module_name = (
         f"grouped_gemm_{in_dtype}_{_scaling}_{layout}_{_variant}_{out_dtype}"
-        f"_n{n}_k{k}_g{num_groups}"
+        f"_n{_dim_tag(n)}_k{_dim_tag(k)}_g{_dim_tag(num_groups)}"
         f"_t{tile_m}x{tile_n}x{tile_k}{_kpad}{_npad}{_roll}{_wpe}{_wg}{_rbase}{_gbb}"
     ).replace("-", "_")
 
@@ -1088,6 +1112,12 @@ def compile_fp8_grouped_gemm(
                     ) // fx.Index(tile_k)
                     _main = _kt_n - fx.Index(1)
                     _run_main = True
+                elif const_expr(k is None):
+                    # ceil(K / tile_k), which is exact where the host has
+                    # checked that K fills whole tiles.
+                    _kt_n = (k_in + fx.Index(tile_k - 1)) // fx.Index(tile_k)
+                    _main = _kt_n - fx.Index(1)
+                    _run_main = True
                 else:
                     _main = num_k_tiles - 1
                     _run_main = num_k_tiles > 1
@@ -1118,7 +1148,7 @@ def compile_fp8_grouped_gemm(
                     _b_regs = [Vector(v) for v in _res[_n_acc + _n_a :]]
                 # The peeled tile. Clamped so an empty group still names a
                 # real tile; every one of its loads is masked off regardless.
-                if const_expr(k_grouped):
+                if const_expr(k_grouped or k is None):
                     _last = fx.Index(
                         arith.maxsi(
                             arith.index_cast(T.i32, _kt_n - fx.Index(1)),
