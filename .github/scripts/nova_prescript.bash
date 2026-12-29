@@ -118,6 +118,9 @@ elif [[ $CU_VERSION = rocm* ]]; then
   export mslk_build_variant="rocm"
   # CU_VERSION has the format `rocm6300`, so extract only the `6300` part
   export BUILD_ROCM_VERSION="${CU_VERSION:4}"
+  # Serve the native ops with exported FlyDSL kernels; prepare_mslk_build
+  # installs FlyDSL, which the build then needs
+  export MSLK_FLYDSL_NATIVE=1
 
 else
   echo "[NOVA] ERROR: Unrecognized CU_VERSION: ${CU_VERSION}. Expected cu* or rocm*."
