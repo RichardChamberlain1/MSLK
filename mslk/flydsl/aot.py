@@ -60,6 +60,11 @@ _NATIVE_KERNEL_MODULES: List[str] = [
 
 _DEFAULT_MAX_WORKERS: int = 64
 
+# Native exports compile about a second each, and every worker first spends
+# about as long again importing torch on many cores, so a few workers finish
+# as soon as many and use a fraction of the CPU.
+_NATIVE_DEFAULT_MAX_WORKERS: int = 8
+
 
 @contextmanager
 def _compile_only_env(cache_dir: str) -> Iterator[None]:
@@ -87,12 +92,12 @@ def _affinity_aware_cpu_count() -> int:
         return max(os.cpu_count() or 1, 1)
 
 
-def _resolve_max_workers(num_jobs: int) -> int:
+def _resolve_max_workers(num_jobs: int, cap: int = _DEFAULT_MAX_WORKERS) -> int:
     env = os.environ.get("MSLK_FLYDSL_AOT_WORKERS")
     if env is not None:
         workers = max(int(env), 1)
     else:
-        workers = min(_affinity_aware_cpu_count(), _DEFAULT_MAX_WORKERS)
+        workers = min(_affinity_aware_cpu_count(), cap)
     return max(min(workers, num_jobs), 1)
 
 
@@ -414,7 +419,7 @@ def export_native(
             raise ValueError(
                 f"FlyDSL native export: variants declared twice: {duplicates}"
             )
-        max_workers = _resolve_max_workers(len(jobs))
+        max_workers = _resolve_max_workers(len(jobs), _NATIVE_DEFAULT_MAX_WORKERS)
         print(
             f"[mslk] FlyDSL native export: {len(jobs)} kernels for {arch}, "
             f"{max_workers} worker processes"

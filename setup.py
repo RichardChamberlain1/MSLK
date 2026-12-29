@@ -810,6 +810,7 @@ def main(argv: List[str]) -> None:
             "mslk.flydsl": ["aot_artifacts/*"],
             "mslk.aiter": ["aiter_version.txt"],
             "mslk.gemm.dispatch": ["tables/*.csv"],
+            "mslk.gemm.flydsl": ["tables/*.csv"],
             "mslk.attention.dispatch": ["tables/*.csv"],
             "mslk.quantize.dispatch": ["tables/*.csv"],
         },

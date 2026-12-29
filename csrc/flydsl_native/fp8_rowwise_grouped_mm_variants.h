@@ -46,7 +46,7 @@ struct Launch {
   hipStream_t stream;
 };
 
-// A tile the kernel is built in, as rowwise_grouped_tiles.TILES lists it.
+// A tile the kernel is built in; rowwise_grouped_tiles names it.
 struct Tile {
   int32_t tile_m;
   int32_t tile_n;
@@ -56,19 +56,24 @@ struct Tile {
   int32_t waves_per_eu;
 };
 
-// rowwise_grouped_tiles' table, keyed per group: rows rounded up to a power of
-// two, and the columns and contraction one group sees. Tiles are indices into
-// tiles().
-struct ExactTile {
+// A row of the kernel's tile table (mslk/gemm/flydsl/tables/), keyed on the
+// device, the layout, the group count, one group's weight [n, k], and A's rows
+// up to m_max. -1 in g, n and k stands for the table's "*": the row serves any
+// shape without a row of its own. Tiles are indices into tiles().
+struct TileRow {
+  const char* arch;
+  int32_t cu_num;
   Layout layout;
-  int64_t m_bucket;
+  int64_t g;
   int64_t n;
   int64_t k;
+  int64_t m_max;
   int32_t tile;
 };
-struct BucketTile {
-  Layout layout;
-  int64_t m_bucket;
+
+// The tile for whatever an architecture's rows do not place.
+struct ArchDefault {
+  const char* arch;
   int32_t tile;
 };
 
@@ -95,9 +100,8 @@ struct Variant {
 // Defined in the generated table.
 std::span<const Variant> variants();
 std::span<const Tile> tiles();
-int32_t default_tile();
-std::span<const ExactTile> exact_tiles();
-std::span<const BucketTile> bucket_tiles();
+std::span<const TileRow> tile_rows();
+std::span<const ArchDefault> arch_defaults();
 
 // The statuses an export's launch returns before its kernel is ready to run
 // on the current GPU, as the export's header defines them

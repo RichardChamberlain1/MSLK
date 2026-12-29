@@ -12,7 +12,6 @@
 // has to stay in step with it.
 
 #include <algorithm>
-#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -34,25 +33,32 @@ constexpr int64_t kBufferLimitBytes = int64_t{1} << 32;
 
 constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
 
-// The architecture of `device` as the exports name it, e.g. "gfx950", or empty
-// if the runtime cannot say.
-std::string_view device_arch(int device) {
+// What the tile table keys a device on: its architecture as the exports name
+// it, e.g. "gfx950", and its compute-unit count.
+struct DeviceInfo {
+  std::string arch;
+  int32_t cu_num = 0;
+};
+
+// `device`'s DeviceInfo; an empty arch if the runtime cannot say.
+const DeviceInfo& device_info(int device) {
   static std::mutex mutex;
-  static std::unordered_map<int, std::string> archs;
+  static std::unordered_map<int, DeviceInfo> infos;
   std::lock_guard<std::mutex> lock(mutex);
-  auto it = archs.find(device);
-  if (it == archs.end()) {
+  auto it = infos.find(device);
+  if (it == infos.end()) {
     hipDeviceProp_t props;
-    std::string arch;
+    DeviceInfo info;
     if (hipGetDeviceProperties(&props, device) == hipSuccess) {
       // gcnArchName carries target features after the processor, as in
       // "gfx950:sramecc+:xnack-".
-      arch = props.gcnArchName;
-      arch = arch.substr(0, arch.find(':'));
+      info.arch = props.gcnArchName;
+      info.arch = info.arch.substr(0, info.arch.find(':'));
+      info.cu_num = props.multiProcessorCount;
     }
-    it = archs.emplace(device, std::move(arch)).first;
+    it = infos.emplace(device, std::move(info)).first;
   }
-  // Map nodes are stable, so the view outlives the lock.
+  // Map nodes are stable, so the reference outlives the lock.
   return it->second;
 }
 
@@ -135,63 +141,69 @@ int64_t num_m_tiles(Layout layout, int64_t M, int64_t G, int64_t tile_m) {
   return 0;
 }
 
-// rowwise_grouped_tiles.per_group: one group's rows, columns and contraction,
-// from the kernel's extents.
+// rowwise_grouped_tiles.key_shape: a problem's (M, N, K) as the tile table keys
+// them, the rows of A and one group's weight, from the kernel's extents.
 struct GroupShape {
   int64_t m;
   int64_t n;
   int64_t k;
 };
 
-GroupShape per_group(Layout layout, int64_t M, int64_t N, int64_t K, int64_t G) {
+GroupShape key_shape(Layout layout, int64_t M, int64_t N, int64_t K, int64_t G) {
   G = std::max<int64_t>(G, 1);
   switch (layout) {
     case Layout::k_offsets:
       return {M, N, K / G};
     case Layout::n_offsets:
-      return {M / G, N / G, K};
+      return {M, N / G, K};
     case Layout::offsets:
     case Layout::batched:
       break;
   }
-  return {M / G, N, K};
+  return {M, N, K};
 }
 
-int64_t next_pow2(int64_t x) {
-  int64_t p = 1;
-  while (p < x) {
-    p *= 2;
+// The tile table's tile for a problem, as rowwise_grouped_tiles.choose has it:
+// the row for the device, layout, group count and group weight with the
+// smallest m_max at or above A's rows; else the same from the "*" rows; else
+// the architecture's default. -1 where the architecture has none.
+int32_t choose_tile(
+    const DeviceInfo& device,
+    Layout layout,
+    int64_t g,
+    const GroupShape& shape) {
+  const int64_t m = std::max<int64_t>(shape.m, 1);
+  for (const bool fallback : {false, true}) {
+    const TileRow* best = nullptr;
+    for (const TileRow& r : tile_rows()) {
+      const bool key = fallback
+          ? r.g == -1 && r.n == -1 && r.k == -1
+          : r.g == g && r.n == shape.n && r.k == shape.k;
+      if (key && device.arch == r.arch && device.cu_num == r.cu_num &&
+          r.layout == layout && r.m_max >= m &&
+          (best == nullptr || r.m_max < best->m_max)) {
+        best = &r;
+      }
+    }
+    if (best != nullptr) {
+      return best->tile;
+    }
   }
-  return p;
+  for (const ArchDefault& d : arch_defaults()) {
+    if (device.arch == d.arch) {
+      return d.tile;
+    }
+  }
+  return -1;
 }
 
-// rowwise_grouped_tiles.choose: the table's tile for one group's shape.
-int32_t choose_tile(Layout layout, const GroupShape& g) {
-  const int64_t m_bucket = next_pow2(std::max<int64_t>(g.m, 1));
-  for (const ExactTile& e : exact_tiles()) {
-    if (e.layout == layout && e.m_bucket == m_bucket && e.n == g.n &&
-        e.k == g.k) {
-      return e.tile;
+int32_t default_tile(std::string_view arch) {
+  for (const ArchDefault& d : arch_defaults()) {
+    if (arch == d.arch) {
+      return d.tile;
     }
   }
-  // The nearest row bucket of the layout by ratio, the smaller on a tie.
-  const BucketTile* nearest = nullptr;
-  auto distance = [&](int64_t b) {
-    return std::abs(
-        static_cast<int>(std::bit_width(static_cast<uint64_t>(b))) -
-        static_cast<int>(std::bit_width(static_cast<uint64_t>(m_bucket))));
-  };
-  for (const BucketTile& b : bucket_tiles()) {
-    if (b.layout != layout) {
-      continue;
-    }
-    if (nearest == nullptr || distance(b.m_bucket) < distance(nearest->m_bucket) ||
-        (distance(b.m_bucket) == distance(nearest->m_bucket) &&
-         b.m_bucket < nearest->m_bucket)) {
-      nearest = &b;
-    }
-  }
-  return nearest != nullptr ? nearest->tile : default_tile();
+  return -1;
 }
 
 // The exported variant of tile `tile` that serves the problem as the Python
@@ -220,31 +232,30 @@ const Variant* find_variant(
 }
 
 // The variant to launch, chosen as grouped_dispatch.rowwise_tile chooses the
-// Python path's tile: the table's tile, or its default where the problem needs
-// an operand based per group or per tile, or where the table's tile is not
-// built for this GPU. Null where nothing serves the problem.
+// Python path's tile: the table's tile, or the architecture's default where the
+// table's tile is not built in the addressing form the problem needs. Null
+// where nothing serves the problem.
 const Variant* choose_variant(
-    std::string_view arch,
+    const DeviceInfo& device,
     Layout layout,
     const Launch& l) {
-  int32_t tile = choose_tile(layout, per_group(layout, l.M, l.N, l.K, l.G));
-  Addressing plan =
-      addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
-  if (!plan.reachable || plan.group_based_b ||
-      plan.row_basing != RowBasing::whole) {
-    tile = default_tile();
-    plan = addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
+  const int32_t fallback = default_tile(device.arch);
+  for (const int32_t tile :
+       {choose_tile(device, layout, l.G, key_shape(layout, l.M, l.N, l.K, l.G)),
+        fallback}) {
+    if (tile < 0) {
+      continue;
+    }
+    const Addressing plan =
+        addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
+    if (!plan.reachable) {
+      continue;
+    }
+    if (const Variant* v = find_variant(device.arch, layout, tile, plan, l)) {
+      return v;
+    }
   }
-  if (!plan.reachable) {
-    return nullptr;
-  }
-  const Variant* v = find_variant(arch, layout, tile, plan, l);
-  if (v == nullptr && tile != default_tile()) {
-    tile = default_tile();
-    plan = addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
-    v = plan.reachable ? find_variant(arch, layout, tile, plan, l) : nullptr;
-  }
-  return v;
+  return nullptr;
 }
 
 int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
@@ -311,7 +322,7 @@ int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
   if (hipGetDevice(&device) != hipSuccess) {
     return MSLK_STATUS_LAUNCH_FAILED;
   }
-  const std::string_view arch = device_arch(device);
+  const DeviceInfo& info = device_info(device);
 
   Launch launch{
       .out = args.out,
@@ -327,7 +338,7 @@ int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
       .num_m_tiles = 0,
       .stream = stream,
   };
-  const Variant* v = choose_variant(arch, layout, launch);
+  const Variant* v = choose_variant(info, layout, launch);
   if (v == nullptr) {
     return MSLK_STATUS_UNSUPPORTED;
   }

@@ -423,47 +423,55 @@ _launch_blockscale = tunable(
 
 
 def rowwise_tile(XQ, WQ, m_sizes, layout, b_preshuffled):
-    """The untuned tile for a rowwise problem: rowwise_grouped_tiles' choice for
-    the torch-native layouts on plain weights, which the native library makes the
-    same way, and DEFAULT_TILE otherwise.
-
-    The table's tile gives way to its DEFAULT where the problem needs an operand
-    based per group or per tile, the only tile the native library builds those
-    forms in, and where the GPU's LDS cannot hold it.
-    """
-    from flydsl.runtime.device import get_rocm_arch
+    """The untuned tile for a rowwise problem: the kernel's tile table's choice
+    for the torch-native layouts on plain weights (see rowwise_grouped_tiles),
+    which the native library makes the same way, and DEFAULT_TILE otherwise."""
     from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+    from mslk.utils.shape_table import device_key
 
     if b_preshuffled or layout not in tiles.LAYOUTS:
         return DEFAULT_TILE
     total_M, K = XQ.shape
     G, N = _group_and_n(WQ, m_sizes, layout)
-    name = tiles.choose(layout, *tiles.per_group(layout, total_M, N, K, G))
-    tile = tiles.TILES[name]
+    device = device_key(XQ.device.index)
+    name = tiles.choose(device, layout, G, *tiles.key_shape(layout, total_M, N, K, G))
     group_based_b, row_basing = _addressing_plan(
-        total_M, N, K, G, XQ.element_size(), layout, tile["tile_m"]
+        total_M, N, K, G, XQ.element_size(), layout, tiles.parse(name)["tile_m"]
     )
-    if group_based_b or row_basing != "whole" or not tile_fits(tile, get_rocm_arch()):
-        return tiles.TILES[tiles.DEFAULT]
-    return tile
+    if (group_based_b or row_basing != "whole") and name not in based_tiles(device[0]):
+        # The forms for operands past one buffer descriptor are built in few
+        # tiles; this one has none.
+        name = tiles.default(device[0])
+    return tiles.parse(name)
 
 
-def tile_fits(tile, arch):
-    """Whether the plain-B kernel's LDS staging for ``tile`` fits on ``arch``."""
-    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm_common import (
-        validate_lds_budget_plain,
-    )
+def needs_basing(layout, total_M, N, K, G, tile_m):
+    """Whether a problem needs an operand based per group or per tile."""
+    group_based_b, row_basing = _addressing_plan(total_M, N, K, G, 1, layout, tile_m)
+    return group_based_b or row_basing != "whole"
 
-    try:
-        validate_lds_budget_plain(
-            tile_m=tile["tile_m"],
-            tile_n=tile["tile_n"],
-            tile_k=tile["tile_k"],
-            arch=arch,
+
+@functools.lru_cache(maxsize=None)
+def based_tiles(gfx):
+    """The tiles built in the forms for operands past one buffer descriptor on
+    ``gfx``: its default, and every tile its table chose for a shape that needs
+    them, at the top of the shape's bucket."""
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+
+    names = {tiles.default(gfx)}
+    for row in tiles.exact_rows(gfx):
+        layout, G = row["layout"], int(row["G"])
+        extents = tiles.kernel_extents(
+            layout, int(row["M_max"]), int(row["N"]), int(row["K"]), G
         )
-    except ValueError:
-        return False
-    return True
+        tile_m = tiles.parse(row["tile"])["tile_m"]
+        try:
+            if needs_basing(layout, *extents, G, tile_m):
+                names.add(row["tile"])
+        except ValueError:
+            # Beyond what any basing reaches; nothing is built for it.
+            pass
+    return frozenset(names)
 
 
 def _rowwise_default(
@@ -581,37 +589,47 @@ def dispatch(
 # the group count are runtime values there, so a variant is not a shape but one
 # compiled form of the kernel: its layout, tile, and the padding and addressing
 # the problem needs. The native library picks the tile as rowwise_tile does,
-# from the table in rowwise_grouped_tiles, which is generated into it alongside
-# the variants.
+# from the kernel's tile table (see rowwise_grouped_tiles), whose rows are
+# generated into it alongside the variants.
 NATIVE_ARCHS = ("gfx942", "gfx950")
 
 
 def _native_variants(arch):
     """Every compiled form the native library needs on ``arch``.
 
-    Each tile the table can choose for a layout comes with every padding form
-    the layout can need. The addressing forms for operands past what one buffer
-    descriptor reaches come in the table's DEFAULT tile only, as rowwise_tile
-    chooses for those problems. A tile that does not fit ``arch``'s LDS is left
-    out, and the table's choice of it falls back to DEFAULT there too.
+    Each tile the tile table can choose there comes in every padding form its
+    layout can need, and the tiles rowwise_tile may run on operands past one
+    buffer descriptor (based_tiles) also in the forms for those.
     """
+    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm_common import (
+        validate_lds_budget_plain,
+    )
     from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
 
+    based = based_tiles(arch)
     variants = []
     for layout in tiles.LAYOUTS:
-        names = {tiles.DEFAULT}
-        names |= {name for key, name in tiles.EXACT.items() if key[0] == layout}
-        names |= {name for key, name in tiles.BY_M.items() if key[0] == layout}
+        names = {tiles.default(arch)} | {
+            r["tile"]
+            for r in tiles.table().rows
+            if r["gfx"] == arch and r["layout"] == layout
+        }
         # A group's column end is a runtime value when the groups divide N, so
         # that layout is always masked along N.
         n_paddings = (True,) if layout == "n_offsets" else (False, True)
         b_stacked = layout not in ("n_offsets", "k_offsets")
         based_rows = "tile" if layout == "offsets" else "group"
-        for name in sorted(names, key=list(tiles.TILES).index):
-            if not tile_fits(tiles.TILES[name], arch):
-                continue
+        for name in sorted(names):
+            tile = tiles.parse(name)
+            # Raises if the table names a tile the GPU's LDS cannot hold.
+            validate_lds_budget_plain(
+                tile_m=tile["tile_m"],
+                tile_n=tile["tile_n"],
+                tile_k=tile["tile_k"],
+                arch=arch,
+            )
             addressing = [(False, "whole")]
-            if name == tiles.DEFAULT:
+            if name in based:
                 addressing += [
                     (group_based_b, row_basing)
                     for row_basing in ("whole", based_rows)
@@ -624,7 +642,7 @@ def _native_variants(arch):
                         variants.append(
                             {
                                 "layout": layout,
-                                **tiles.TILES[name],
+                                **tile,
                                 "k_padding": k_padding,
                                 "n_padding": n_padding,
                                 "group_based_b": group_based_b,
@@ -734,11 +752,7 @@ def _native_row(variant, arch, symbol):
     from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
 
     v = variant
-    tile = next(
-        index
-        for index, t in enumerate(tiles.TILES.values())
-        if all(v[field] == t[field] for field in t)
-    )
+    tile = _native_tile_names().index(tiles.tile_name(v))
     # The finest K and N each variant can end on, as check_problem_shape has it.
     k_align = K_LOAD_BYTES // ELEM_BYTES["fp8"] if v["k_padding"] else v["tile_k"]
     n_align = N_STORE_ELEMS if v["n_padding"] else v["tile_n"]
@@ -764,48 +778,61 @@ def _native_row(variant, arch, symbol):
     return "{" + ", ".join(f".{name} = {value}" for name, value in fields.items()) + "}"
 
 
-def _native_tables():
-    """rowwise_grouped_tiles' table in C++, for the native library's tile choice."""
+def _native_tile_names():
+    """Every tile the native library's table can name, in the order its C++
+    lists them: each exported architecture's default and table tiles."""
     from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
 
-    index = {name: i for i, name in enumerate(tiles.TILES)}
+    names = {tiles.default(arch) for arch in NATIVE_ARCHS}
+    names |= {row["tile"] for row in tiles.table().rows}
+    return sorted(names)
 
-    def tile_row(t):
-        return "{%d, %d, %d, %d, %d, %d}" % tuple(
-            t[f]
-            for f in (
-                "tile_m",
-                "tile_n",
-                "tile_k",
-                "waves_m",
-                "waves_n",
-                "waves_per_eu",
-            )
-        )
 
+def _native_tables():
+    """The tile table in C++, for the native library's tile choice; see
+    fp8_rowwise_grouped_mm_variants.h."""
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+
+    names = _native_tile_names()
+
+    def tile_row(name):
+        t = tiles.parse(name)
+        fields = ("tile_m", "tile_n", "tile_k", "waves_m", "waves_n", "waves_per_eu")
+        return "{" + ", ".join(str(t[f]) for f in fields) + "}"
+
+    def extent(value):
+        return "-1" if value == "*" else value
+
+    rows = sorted(
+        tiles.table().rows,
+        key=lambda r: (r["gfx"], int(r["cu_num"]), r["layout"], r["G"], r["N"], r["K"])
+        + (int(r["M_max"]),),
+    )
     lines = ["const Tile kTiles[] = {"]
-    lines += [f"    {tile_row(t)}, // {name}" for name, t in tiles.TILES.items()]
+    lines += [f"    {tile_row(name)}, // {name}" for name in names]
+    lines += ["};", "const ArchDefault kArchDefaults[] = {"]
     lines += [
-        "};",
-        f"const int32_t kDefaultTile = {index[tiles.DEFAULT]};",
-        "const ExactTile kExactTiles[] = {",
+        f'    {{"{arch}", {names.index(tiles.default(arch))}}},'
+        for arch in NATIVE_ARCHS
     ]
+    lines += ["};"]
+    if rows:
+        lines += ["const TileRow kTileRows[] = {"]
+        lines += [
+            f'    {{"{r["gfx"]}", {r["cu_num"]}, Layout::{r["layout"]}, '
+            f"{extent(r['G'])}, {extent(r['N'])}, {extent(r['K'])}, {r['M_max']}, "
+            f"{names.index(r['tile'])}}},"
+            for r in rows
+        ]
+        lines += [
+            "};",
+            "std::span<const TileRow> tile_rows() { return kTileRows; }",
+        ]
+    else:
+        lines += ["std::span<const TileRow> tile_rows() { return {}; }"]
     lines += [
-        f"    {{Layout::{layout}, {m}, {n}, {k}, {index[name]}}},"
-        for (layout, m, n, k), name in sorted(tiles.EXACT.items())
-    ]
-    lines += ["};", "const BucketTile kBucketTiles[] = {"]
-    lines += [
-        f"    {{Layout::{layout}, {m}, {index[name]}}},"
-        for (layout, m), name in sorted(tiles.BY_M.items())
-    ]
-    lines += [
-        "};",
-        "",
         "std::span<const Tile> tiles() { return kTiles; }",
-        "int32_t default_tile() { return kDefaultTile; }",
-        "std::span<const ExactTile> exact_tiles() { return kExactTiles; }",
-        "std::span<const BucketTile> bucket_tiles() { return kBucketTiles; }",
+        "std::span<const ArchDefault> arch_defaults() { return kArchDefaults; }",
     ]
     return "\n".join(lines)
 
