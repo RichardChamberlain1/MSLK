@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -32,25 +33,32 @@ constexpr int64_t kBufferLimitBytes = int64_t{1} << 32;
 
 constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
 
-// The architecture of `device` as the exports name it, e.g. "gfx950", or empty
-// if the runtime cannot say.
-std::string_view device_arch(int device) {
+// What the tile table keys a device on: its architecture as the exports name
+// it, e.g. "gfx950", and its compute-unit count.
+struct DeviceInfo {
+  std::string arch;
+  int32_t cu_num = 0;
+};
+
+// `device`'s DeviceInfo; an empty arch if the runtime cannot say.
+const DeviceInfo& device_info(int device) {
   static std::mutex mutex;
-  static std::unordered_map<int, std::string> archs;
+  static std::unordered_map<int, DeviceInfo> infos;
   std::lock_guard<std::mutex> lock(mutex);
-  auto it = archs.find(device);
-  if (it == archs.end()) {
+  auto it = infos.find(device);
+  if (it == infos.end()) {
     hipDeviceProp_t props;
-    std::string arch;
+    DeviceInfo info;
     if (hipGetDeviceProperties(&props, device) == hipSuccess) {
       // gcnArchName carries target features after the processor, as in
       // "gfx950:sramecc+:xnack-".
-      arch = props.gcnArchName;
-      arch = arch.substr(0, arch.find(':'));
+      info.arch = props.gcnArchName;
+      info.arch = info.arch.substr(0, info.arch.find(':'));
+      info.cu_num = props.multiProcessorCount;
     }
-    it = archs.emplace(device, std::move(arch)).first;
+    it = infos.emplace(device, std::move(info)).first;
   }
-  // Map nodes are stable, so the view outlives the lock.
+  // Map nodes are stable, so the reference outlives the lock.
   return it->second;
 }
 
@@ -133,66 +141,179 @@ int64_t num_m_tiles(Layout layout, int64_t M, int64_t G, int64_t tile_m) {
   return 0;
 }
 
-bool serves(
-    const Variant& v,
+// rowwise_grouped_tiles.key_shape: a problem's (M, N, K) as the tile table keys
+// them, the rows of A and one group's weight, from the kernel's extents.
+struct GroupShape {
+  int64_t m;
+  int64_t n;
+  int64_t k;
+};
+
+GroupShape key_shape(Layout layout, int64_t M, int64_t N, int64_t K, int64_t G) {
+  G = std::max<int64_t>(G, 1);
+  switch (layout) {
+    case Layout::k_offsets:
+      return {M, N, K / G};
+    case Layout::n_offsets:
+      return {M, N / G, K};
+    case Layout::offsets:
+    case Layout::batched:
+      break;
+  }
+  return {M, N, K};
+}
+
+// The tile table's tile for a problem, as rowwise_grouped_tiles.choose has it:
+// the row for the device, layout, group count and group weight with the
+// smallest m_max at or above A's rows; else the same from the "*" rows; else
+// the architecture's default. -1 where the architecture has none.
+int32_t choose_tile(
+    const DeviceInfo& device,
+    Layout layout,
+    int64_t g,
+    const GroupShape& shape) {
+  const int64_t m = std::max<int64_t>(shape.m, 1);
+  for (const bool fallback : {false, true}) {
+    const TileRow* best = nullptr;
+    for (const TileRow& r : tile_rows()) {
+      const bool key = fallback
+          ? r.g == -1 && r.n == -1 && r.k == -1
+          : r.g == g && r.n == shape.n && r.k == shape.k;
+      if (key && device.arch == r.arch && device.cu_num == r.cu_num &&
+          r.layout == layout && r.m_max >= m &&
+          (best == nullptr || r.m_max < best->m_max)) {
+        best = &r;
+      }
+    }
+    if (best != nullptr) {
+      return best->tile;
+    }
+  }
+  for (const ArchDefault& d : arch_defaults()) {
+    if (device.arch == d.arch) {
+      return d.tile;
+    }
+  }
+  return -1;
+}
+
+int32_t default_tile(std::string_view arch) {
+  for (const ArchDefault& d : arch_defaults()) {
+    if (arch == d.arch) {
+      return d.tile;
+    }
+  }
+  return -1;
+}
+
+// The exported variant of tile `tile` that serves the problem as the Python
+// launch would compile it, or null.
+const Variant* find_variant(
     std::string_view arch,
     Layout layout,
+    int32_t tile,
+    const Addressing& plan,
     const Launch& l) {
-  if (arch != v.arch || layout != v.layout) {
-    return false;
+  const Tile& t = tiles()[tile];
+  const bool k_padding = l.K % t.tile_k != 0;
+  // A group's column end is a runtime value when the groups divide N, so that
+  // layout is always masked along N.
+  const bool n_padding = l.N % t.tile_n != 0 || layout == Layout::n_offsets;
+  for (const Variant& v : variants()) {
+    if (arch == v.arch && v.layout == layout && v.tile == tile &&
+        v.k_padding == k_padding && v.n_padding == n_padding &&
+        v.group_based_b == plan.group_based_b &&
+        v.row_basing == plan.row_basing && l.K % v.k_align == 0 &&
+        l.N % v.n_align == 0) {
+      return &v;
+    }
   }
-  // A variant that masks a partial tile could serve a whole one too, but more
-  // slowly, so each problem takes the form that matches it exactly.
-  if ((l.K % v.tile_k != 0) != v.k_padding ||
-      (l.N % v.tile_n != 0) != v.n_padding) {
-    return false;
+  return nullptr;
+}
+
+// The variant to launch, chosen as grouped_dispatch.rowwise_tile chooses the
+// Python path's tile: the table's tile, or the architecture's default where the
+// table's tile is not built in the addressing form the problem needs. Null
+// where nothing serves the problem.
+const Variant* choose_variant(
+    const DeviceInfo& device,
+    Layout layout,
+    const Launch& l) {
+  const int32_t fallback = default_tile(device.arch);
+  for (const int32_t tile :
+       {choose_tile(device, layout, l.G, key_shape(layout, l.M, l.N, l.K, l.G)),
+        fallback}) {
+    if (tile < 0) {
+      continue;
+    }
+    const Addressing plan =
+        addressing_plan(layout, l.M, l.N, l.K, l.G, tiles()[tile].tile_m);
+    if (!plan.reachable) {
+      continue;
+    }
+    if (const Variant* v = find_variant(device.arch, layout, tile, plan, l)) {
+      return v;
+    }
   }
-  if (l.K % v.k_align != 0 || l.N % v.n_align != 0) {
-    return false;
-  }
-  const Addressing plan = addressing_plan(layout, l.M, l.N, l.K, l.G, v.tile_m);
-  return plan.reachable && plan.group_based_b == v.group_based_b &&
-      plan.row_basing == v.row_basing;
+  return nullptr;
 }
 
 int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
   if (args.G < 0 || args.M < 0 || args.N < 0 || args.K < 0) {
     return MSLK_STATUS_INVALID_ARGUMENT;
   }
+  // The kernel's layout, its extents (A's rows, B's output columns, the
+  // contraction) and the output's element count, from the API's.
   Layout layout;
+  int64_t M = args.M;
+  int64_t out_elems;
   switch (args.layout) {
     case MSLK_GROUPED_2D3D:
       layout = Layout::offsets;
+      out_elems = args.M * args.N;
       break;
     case MSLK_GROUPED_3D3D:
+      layout = Layout::batched;
+      M = args.G * args.M;
+      out_elems = args.G * args.M * args.N;
+      break;
     case MSLK_GROUPED_3D2D:
+      layout = Layout::n_offsets;
+      M = args.G * args.M;
+      out_elems = args.M * args.N;
+      break;
     case MSLK_GROUPED_2D2D:
-      // No kernels are exported for these layouts yet.
-      return MSLK_STATUS_UNSUPPORTED;
+      layout = Layout::k_offsets;
+      out_elems = args.G * args.M * args.N;
+      break;
     default:
       return MSLK_STATUS_INVALID_ARGUMENT;
   }
+  const bool has_offsets = layout != Layout::batched;
+  if ((args.offsets != nullptr) != has_offsets && args.G > 0) {
+    return MSLK_STATUS_INVALID_ARGUMENT;
+  }
 
-  if (args.M == 0 || args.N == 0) {
+  if (out_elems == 0) {
     return MSLK_STATUS_SUCCESS;
   }
   if (args.out == nullptr) {
     return MSLK_STATUS_INVALID_ARGUMENT;
   }
-  if (args.K == 0 || args.G == 0) {
+  if (M == 0 || args.N == 0 || args.K == 0 || args.G == 0) {
     // Nothing to contract, or no group to take any row: every output is an
     // empty sum. The kernel would not launch, so write the zeros here.
-    const size_t bytes = static_cast<size_t>(args.M) * args.N * 2;
+    const size_t bytes = static_cast<size_t>(out_elems) * 2;
     return hipMemsetAsync(args.out, 0, bytes, stream) == hipSuccess
         ? MSLK_STATUS_SUCCESS
         : MSLK_STATUS_LAUNCH_FAILED;
   }
   if (args.xq == nullptr || args.wq == nullptr || args.x_scale == nullptr ||
-      args.w_scale == nullptr || args.offsets == nullptr) {
+      args.w_scale == nullptr) {
     return MSLK_STATUS_INVALID_ARGUMENT;
   }
   // The launcher takes each extent as an int32.
-  if (args.M > kInt32Max || args.N > kInt32Max || args.K > kInt32Max ||
+  if (M > kInt32Max || args.N > kInt32Max || args.K > kInt32Max ||
       args.G > kInt32Max) {
     return MSLK_STATUS_UNSUPPORTED;
   }
@@ -201,7 +322,7 @@ int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
   if (hipGetDevice(&device) != hipSuccess) {
     return MSLK_STATUS_LAUNCH_FAILED;
   }
-  const std::string_view arch = device_arch(device);
+  const DeviceInfo& info = device_info(device);
 
   Launch launch{
       .out = args.out,
@@ -210,26 +331,24 @@ int32_t run(const mslk_fp8_rowwise_grouped_mm_args& args, hipStream_t stream) {
       .x_scale = args.x_scale,
       .w_scale = args.w_scale,
       .group_meta = args.offsets,
-      .M = static_cast<int32_t>(args.M),
+      .M = static_cast<int32_t>(M),
       .N = static_cast<int32_t>(args.N),
       .K = static_cast<int32_t>(args.K),
       .G = static_cast<int32_t>(args.G),
       .num_m_tiles = 0,
       .stream = stream,
   };
-  for (const Variant& v : variants()) {
-    if (!serves(v, arch, layout, launch)) {
-      continue;
-    }
-    const int64_t m_tiles = num_m_tiles(layout, args.M, args.G, v.tile_m);
-    if (m_tiles > kInt32Max) {
-      continue;
-    }
-    launch.num_m_tiles = static_cast<int32_t>(m_tiles);
-    return v.launch(launch) == 0 ? MSLK_STATUS_SUCCESS
-                                 : MSLK_STATUS_LAUNCH_FAILED;
+  const Variant* v = choose_variant(info, layout, launch);
+  if (v == nullptr) {
+    return MSLK_STATUS_UNSUPPORTED;
   }
-  return MSLK_STATUS_UNSUPPORTED;
+  const int64_t m_tiles = num_m_tiles(layout, M, args.G, v->tile_m);
+  if (m_tiles > kInt32Max) {
+    return MSLK_STATUS_UNSUPPORTED;
+  }
+  launch.num_m_tiles = static_cast<int32_t>(m_tiles);
+  return v->launch(launch) == 0 ? MSLK_STATUS_SUCCESS
+                                : MSLK_STATUS_LAUNCH_FAILED;
 }
 
 } // namespace

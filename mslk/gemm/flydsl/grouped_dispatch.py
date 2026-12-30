@@ -420,8 +420,82 @@ def launch(
 _launch_blockscale = tunable(
     configs=BLOCKSCALE_TILES, default=DEFAULT_TILE, key=_KEY, prune=_PRUNE
 )(launch)
+
+
+def rowwise_tile(XQ, WQ, m_sizes, layout, b_preshuffled):
+    """The untuned tile for a rowwise problem: the kernel's tile table's choice
+    for the torch-native layouts on plain weights (see rowwise_grouped_tiles),
+    which the native library makes the same way, and DEFAULT_TILE otherwise."""
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+    from mslk.utils.shape_table import device_key
+
+    if b_preshuffled or layout not in tiles.LAYOUTS:
+        return DEFAULT_TILE
+    total_M, K = XQ.shape
+    G, N = _group_and_n(WQ, m_sizes, layout)
+    device = device_key(XQ.device.index)
+    name = tiles.choose(device, layout, G, *tiles.key_shape(layout, total_M, N, K, G))
+    group_based_b, row_basing = _addressing_plan(
+        total_M, N, K, G, XQ.element_size(), layout, tiles.parse(name)["tile_m"]
+    )
+    if (group_based_b or row_basing != "whole") and name not in based_tiles(device[0]):
+        # The forms for operands past one buffer descriptor are built in few
+        # tiles; this one has none.
+        name = tiles.default(device[0])
+    return tiles.parse(name)
+
+
+def needs_basing(layout, total_M, N, K, G, tile_m):
+    """Whether a problem needs an operand based per group or per tile."""
+    group_based_b, row_basing = _addressing_plan(total_M, N, K, G, 1, layout, tile_m)
+    return group_based_b or row_basing != "whole"
+
+
+@functools.lru_cache(maxsize=None)
+def based_tiles(gfx):
+    """The tiles built in the forms for operands past one buffer descriptor on
+    ``gfx``: its default, and every tile its table chose for a shape that needs
+    them, at the top of the shape's bucket."""
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+
+    names = {tiles.default(gfx)}
+    for row in tiles.exact_rows(gfx):
+        layout, G = row["layout"], int(row["G"])
+        extents = tiles.kernel_extents(
+            layout, int(row["M_max"]), int(row["N"]), int(row["K"]), G
+        )
+        tile_m = tiles.parse(row["tile"])["tile_m"]
+        try:
+            if needs_basing(layout, *extents, G, tile_m):
+                names.add(row["tile"])
+        except ValueError:
+            # Beyond what any basing reaches; nothing is built for it.
+            pass
+    return frozenset(names)
+
+
+def _rowwise_default(
+    XQ,
+    WQ,
+    x_scale,
+    w_scale,
+    m_sizes,
+    out,
+    m_bucket,
+    n,
+    k,
+    g,
+    b_preshuffled,
+    scaling,
+    layout="sizes",
+    *args,
+    **kwargs,
+):
+    return rowwise_tile(XQ, WQ, m_sizes, layout, b_preshuffled)
+
+
 _launch_rowwise = tunable(
-    configs=ROWWISE_TILES, default=DEFAULT_TILE, key=_KEY, prune=_PRUNE
+    configs=ROWWISE_TILES, default=_rowwise_default, key=_KEY, prune=_PRUNE
 )(launch)
 _launch_unscaled = tunable(
     configs=UNSCALED_TILES, default=UNSCALED_DEFAULT_TILE, key=_KEY, prune=_PRUNE
@@ -514,48 +588,119 @@ def dispatch(
 # csrc/flydsl_native/ serves them through mslk_fp8_rowwise_grouped_mm. N, K and
 # the group count are runtime values there, so a variant is not a shape but one
 # compiled form of the kernel: its layout, tile, and the padding and addressing
-# the problem needs. The native library launches the first variant that serves
-# a problem, and reports the problem unsupported when none does.
-NATIVE_ARCHS = ("gfx950",)
+# the problem needs. The native library picks the tile as rowwise_tile does,
+# from the kernel's tile table (see rowwise_grouped_tiles), whose rows are
+# generated into it alongside the variants.
+NATIVE_ARCHS = ("gfx942", "gfx950")
 
-NATIVE_VARIANTS = tuple(
-    {
-        "layout": "offsets",
-        **DEFAULT_TILE,
-        "k_padding": k_padding,
-        "n_padding": False,
-        "group_based_b": False,
-        "row_basing": "whole",
-    }
-    for k_padding in (False, True)
-)
+
+def _native_variants(arch):
+    """Every compiled form the native library needs on ``arch``.
+
+    Each tile the tile table can choose there comes in every padding form its
+    layout can need, and the tiles rowwise_tile may run on operands past one
+    buffer descriptor (based_tiles) also in the forms for those.
+    """
+    from mslk.flydsl.kernels.gemm.fp8_grouped_gemm_common import (
+        validate_lds_budget_plain,
+    )
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+
+    based = based_tiles(arch)
+    variants = []
+    for layout in tiles.LAYOUTS:
+        names = {tiles.default(arch)} | {
+            r["tile"]
+            for r in tiles.table().rows
+            if r["gfx"] == arch and r["layout"] == layout
+        }
+        # A group's column end is a runtime value when the groups divide N, so
+        # that layout is always masked along N.
+        n_paddings = (True,) if layout == "n_offsets" else (False, True)
+        b_stacked = layout not in ("n_offsets", "k_offsets")
+        based_rows = "tile" if layout == "offsets" else "group"
+        for name in sorted(names):
+            tile = tiles.parse(name)
+            # Raises if the table names a tile the GPU's LDS cannot hold.
+            validate_lds_budget_plain(
+                tile_m=tile["tile_m"],
+                tile_n=tile["tile_n"],
+                tile_k=tile["tile_k"],
+                arch=arch,
+            )
+            addressing = [(False, "whole")]
+            if name in based:
+                addressing += [
+                    (group_based_b, row_basing)
+                    for row_basing in ("whole", based_rows)
+                    for group_based_b in ((False, True) if b_stacked else (False,))
+                    if (group_based_b, row_basing) != (False, "whole")
+                ]
+            for k_padding in (False, True):
+                for n_padding in n_paddings:
+                    for group_based_b, row_basing in addressing:
+                        variants.append(
+                            {
+                                "layout": layout,
+                                **tile,
+                                "k_padding": k_padding,
+                                "n_padding": n_padding,
+                                "group_based_b": group_based_b,
+                                "row_basing": row_basing,
+                            }
+                        )
+    return variants
 
 
 def _native_placeholders(layout):
     """CPU tensors standing in for the launcher's operands at export time.
 
-    The export depends only on each operand's dtype and rank, so the sizes are
-    arbitrary; they avoid 1, which a tracer may treat as a broadcast dimension.
+    They take the ranks the torch-native grouped mm passes for ``layout`` (see
+    fp8_rowwise_grouped_gemm.py), since the export fixes each operand's rank;
+    the sizes are arbitrary, and avoid 1, which a tracer may treat as a
+    broadcast dimension.
     """
-    if layout != "offsets":
-        raise NotImplementedError(f"no native export for layout {layout!r}")
     M, N, K, G = 16, 32, 64, 2
-    return (
-        torch.empty(M, N, dtype=torch.bfloat16),
-        torch.empty(M, K, dtype=torch.int8),
-        torch.empty(G, N, K, dtype=torch.int8),
-        torch.empty(M, dtype=torch.float32),
-        torch.empty(G, N, dtype=torch.float32),
-        torch.empty(G, dtype=torch.int32),
-        M,
-        N,
-        K,
-        G,
-        1,
-        # The stream: FlyDSL takes None at compile time, and the export's call
-        # takes the caller's stream instead.
-        None,
-    )
+    e = torch.empty
+    i8, f32, bf16, i32 = torch.int8, torch.float32, torch.bfloat16, torch.int32
+    operands = {
+        # out, A, B, A scales, B scales, group metadata
+        "offsets": (
+            e(M, N, dtype=bf16),
+            e(M, K, dtype=i8),
+            e(G, N, K, dtype=i8),
+            e(M, dtype=f32),
+            e(G, N, dtype=f32),
+            e(G, dtype=i32),
+        ),
+        "batched": (
+            e(G * M, N, dtype=bf16),
+            e(G * M, K, dtype=i8),
+            e(G, N, K, dtype=i8),
+            e(G, M, dtype=f32),
+            e(G, N, dtype=f32),
+            e(G, dtype=i32),
+        ),
+        "n_offsets": (
+            e(M, N, dtype=bf16),
+            e(G * M, K, dtype=i8),
+            e(N, K, dtype=i8),
+            e(G, M, dtype=f32),
+            e(N, dtype=f32),
+            e(G, dtype=i32),
+        ),
+        "k_offsets": (
+            e(G * M, N, dtype=bf16),
+            e(M, K, dtype=i8),
+            e(N, K, dtype=i8),
+            e(G * M, dtype=f32),
+            e(G * N, dtype=f32),
+            e(G, dtype=i32),
+        ),
+    }[layout]
+    # The stream: FlyDSL takes None at compile time, and the export's call
+    # takes the caller's stream instead.
+    return (*operands, M, N, K, G, 1, None)
 
 
 def _export_native(variant, out_dir, symbol):
@@ -604,18 +749,21 @@ def _native_row(variant, arch, symbol):
         K_LOAD_BYTES,
         N_STORE_ELEMS,
     )
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
 
     v = variant
+    tile = _native_tile_names().index(tiles.tile_name(v))
     # The finest K and N each variant can end on, as check_problem_shape has it.
     k_align = K_LOAD_BYTES // ELEM_BYTES["fp8"] if v["k_padding"] else v["tile_k"]
     n_align = N_STORE_ELEMS if v["n_padding"] else v["tile_n"]
     launch = (
-        f"launch_{v['layout']}(&{symbol}_call, &{symbol}__module_init, "
-        f"&{symbol}__module_load, l)"
+        f"launch_layout<Layout::{v['layout']}>(&{symbol}_call, "
+        f"&{symbol}__module_init, &{symbol}__module_load, l)"
     )
     fields = {
         "arch": f'"{arch}"',
         "layout": f"Layout::{v['layout']}",
+        "tile": tile,
         "tile_m": v["tile_m"],
         "tile_n": v["tile_n"],
         "tile_k": v["tile_k"],
@@ -630,6 +778,65 @@ def _native_row(variant, arch, symbol):
     return "{" + ", ".join(f".{name} = {value}" for name, value in fields.items()) + "}"
 
 
+def _native_tile_names():
+    """Every tile the native library's table can name, in the order its C++
+    lists them: each exported architecture's default and table tiles."""
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+
+    names = {tiles.default(arch) for arch in NATIVE_ARCHS}
+    names |= {row["tile"] for row in tiles.table().rows}
+    return sorted(names)
+
+
+def _native_tables():
+    """The tile table in C++, for the native library's tile choice; see
+    fp8_rowwise_grouped_mm_variants.h."""
+    from mslk.gemm.flydsl import rowwise_grouped_tiles as tiles
+
+    names = _native_tile_names()
+
+    def tile_row(name):
+        t = tiles.parse(name)
+        fields = ("tile_m", "tile_n", "tile_k", "waves_m", "waves_n", "waves_per_eu")
+        return "{" + ", ".join(str(t[f]) for f in fields) + "}"
+
+    def extent(value):
+        return "-1" if value == "*" else value
+
+    rows = sorted(
+        tiles.table().rows,
+        key=lambda r: (r["gfx"], int(r["cu_num"]), r["layout"], r["G"], r["N"], r["K"])
+        + (int(r["M_max"]),),
+    )
+    lines = ["const Tile kTiles[] = {"]
+    lines += [f"    {tile_row(name)}, // {name}" for name in names]
+    lines += ["};", "const ArchDefault kArchDefaults[] = {"]
+    lines += [
+        f'    {{"{arch}", {names.index(tiles.default(arch))}}},'
+        for arch in NATIVE_ARCHS
+    ]
+    lines += ["};"]
+    if rows:
+        lines += ["const TileRow kTileRows[] = {"]
+        lines += [
+            f'    {{"{r["gfx"]}", {r["cu_num"]}, Layout::{r["layout"]}, '
+            f"{extent(r['G'])}, {extent(r['N'])}, {extent(r['K'])}, {r['M_max']}, "
+            f"{names.index(r['tile'])}}},"
+            for r in rows
+        ]
+        lines += [
+            "};",
+            "std::span<const TileRow> tile_rows() { return kTileRows; }",
+        ]
+    else:
+        lines += ["std::span<const TileRow> tile_rows() { return {}; }"]
+    lines += [
+        "std::span<const Tile> tiles() { return kTiles; }",
+        "std::span<const ArchDefault> arch_defaults() { return kArchDefaults; }",
+    ]
+    return "\n".join(lines)
+
+
 def native_ops():
     from mslk.flydsl.aot import NativeOp
 
@@ -637,7 +844,8 @@ def native_ops():
         NativeOp(
             name="fp8_rowwise_grouped_mm",
             archs=NATIVE_ARCHS,
-            variants=NATIVE_VARIANTS,
+            variants=_native_variants,
+            tables=_native_tables,
             label=_native_label,
             export=_export_native,
             row=_native_row,

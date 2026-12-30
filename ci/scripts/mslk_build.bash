@@ -288,6 +288,13 @@ __configure_mslk_build_rocm () {
     # ROCm CMake complains about missing AMDGPU_TARGETS, so we explicitly set this
     -DAMDGPU_TARGETS="${arch_list}"
   )
+
+  # Serve the native ops with FlyDSL kernels exported into mslk.so, and build
+  # the native library package_flydsl_native packages
+  if [ "${MSLK_FLYDSL_NATIVE:-0}" == "1" ]; then
+    echo "[BUILD] Building the native FlyDSL library ..."
+    build_args+=(-DMSLK_FLYDSL_NATIVE=ON)
+  fi
 }
 
 __configure_mslk_build_cuda () {

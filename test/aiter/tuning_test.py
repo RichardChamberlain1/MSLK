@@ -218,10 +218,10 @@ class _TensorTuner(_Tuner):
 class TuneShapeTest(unittest.TestCase):
     def _run(self, tuner: _TensorTuner) -> ShapeResult:
         with (
-            mock.patch("mslk.aiter.tuning.device_key", return_value=("gfx950", 256)),
+            mock.patch("mslk.utils.tuning.device_key", return_value=("gfx950", 256)),
             mock.patch("torch.cuda.current_device", return_value=0),
             mock.patch("torch.cuda.synchronize"),
-            mock.patch("mslk.aiter.tuning.time_us", side_effect=[10.0, 1.0]),
+            mock.patch("mslk.utils.tuning.time_us", side_effect=[10.0, 1.0]),
         ):
             return tune_shape(
                 tuner,
@@ -272,11 +272,11 @@ class DriverTest(unittest.TestCase):
             with (
                 mock.patch("sys.argv", ["tune", "-o2", profile]),
                 mock.patch(
-                    "mslk.aiter.tuning.device_key", return_value=("gfx950", 256)
+                    "mslk.utils.tuning.device_key", return_value=("gfx950", 256)
                 ),
                 mock.patch("torch.cuda.current_device", return_value=0),
                 mock.patch("torch.cuda.synchronize"),
-                mock.patch("mslk.aiter.tuning.time_us", return_value=10.0),
+                mock.patch("mslk.utils.tuning.time_us", return_value=10.0),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(io.StringIO()),
             ):

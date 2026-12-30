@@ -19,104 +19,23 @@ device, op-specific key and bucket::
 A call is served by the row for its device and key with the smallest bucket
 bound (``M_max`` here) at or above the call's value, e.g. M=100 by the row with
 M_max=128. Calls the table does not cover use MSLK's kernel, as do all calls
-when aiter is not enabled for the op (see :mod:`mslk.aiter.common`).
+when aiter is not enabled for the op (see :mod:`mslk.aiter.common`). The format
+and its reader are shared with MSLK's kernel tile tables
+(:mod:`mslk.utils.shape_table`); MSLK's kernel picks its own tile, so routing
+compares backends as callers get them.
 """
 
-import bisect
-import csv
 import functools
-import importlib.resources
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
 
-import torch
 from mslk.aiter.common import is_aiter_enabled
 
+# The table format is shared with MSLK's kernel tile tables; see
+# mslk.utils.shape_table.
+from mslk.utils.shape_table import device_key, ShapeTable  # noqa: F401
+
 MSLK: str = "mslk"
-
-_DeviceKey = Tuple[str, int]
-
-
-class ShapeTable:
-    """An op's tuning table: which backend serves each shape on each device."""
-
-    def __init__(
-        self,
-        rows: Sequence[Dict[str, str]],
-        key_columns: Sequence[str],
-        bucket_column: str,
-    ) -> None:
-        self.rows: List[Dict[str, str]] = list(rows)
-        self.key_columns: Tuple[str, ...] = tuple(key_columns)
-        self.bucket_column: str = bucket_column
-        # Keys are compared as strings, so key columns can hold any value
-        # (sizes, dtypes, ...); only the bucket column is numeric.
-        buckets: Dict[Tuple[str, ...], List[Tuple[int, str]]] = {}
-        required_columns = (
-            "gfx",
-            "cu_num",
-            *self.key_columns,
-            bucket_column,
-            "backend",
-        )
-        for row_number, row in enumerate(self.rows, start=2):
-            missing = [c for c in required_columns if not row.get(c)]
-            if missing:
-                raise ValueError(
-                    f"routing-table row {row_number} is missing required column(s): "
-                    + ", ".join(missing)
-                )
-            try:
-                bucket = int(row[bucket_column])
-            except ValueError as error:
-                raise ValueError(
-                    f"routing-table row {row_number} has non-integer "
-                    f"{bucket_column}: {row[bucket_column]!r}"
-                ) from error
-            key = (row["gfx"], row["cu_num"]) + tuple(row[c] for c in self.key_columns)
-            buckets.setdefault(key, []).append((bucket, row["backend"]))
-        self._bounds: Dict[Tuple[str, ...], List[int]] = {}
-        self._backends: Dict[Tuple[str, ...], List[str]] = {}
-        for key, entries in buckets.items():
-            entries.sort()
-            self._bounds[key] = [bound for bound, _ in entries]
-            self._backends[key] = [backend for _, backend in entries]
-
-    @classmethod
-    def from_package(
-        cls,
-        package: str,
-        resource: str,
-        key_columns: Sequence[str],
-        bucket_column: str,
-    ) -> "ShapeTable":
-        text = importlib.resources.files(package).joinpath(resource).read_text()
-        return cls(list(csv.DictReader(text.splitlines())), key_columns, bucket_column)
-
-    def lookup(
-        self, device: _DeviceKey, key: Sequence[object], value: int
-    ) -> Optional[str]:
-        """The backend for ``value`` (e.g. M) under ``key`` (e.g. (N, K)), or
-        ``None`` when the table does not cover it."""
-        full_key = tuple(str(k) for k in tuple(device) + tuple(key))
-        bounds = self._bounds.get(full_key)
-        # Empty calls (e.g. M=0) are never tuned; MSLK's kernel handles them.
-        if bounds is None or value < 1:
-            return None
-        i = bisect.bisect_left(bounds, value)
-        if i == len(bounds):
-            return None
-        return self._backends[full_key][i]
-
-    def __len__(self) -> int:
-        return sum(len(b) for b in self._bounds.values())
-
-
-@functools.lru_cache(maxsize=None)
-def device_key(device_index: int) -> _DeviceKey:
-    """(gfx arch, CU count) of a GPU, the device part of every table key."""
-    props = torch.cuda.get_device_properties(device_index)
-    return props.gcnArchName.split(":")[0], props.multi_processor_count
 
 
 _forced: Dict[str, str] = {}
